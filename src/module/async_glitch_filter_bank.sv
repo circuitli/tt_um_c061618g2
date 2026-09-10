@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-`ifndef ASYNC_GLITCH_FILTER_BANK_SVH
-`define ASYNC_GLITCH_FILTER_BANK_SVH
+`ifndef ASYNC_GLITCH_FILTER_BANK_SV
+`define ASYNC_GLITCH_FILTER_BANK_SV
 `default_nettype none
 
 `include "src/module/async_glitch_filter.sv"
