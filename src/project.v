@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+ 
+`IFNDEF TT_UM_C061618G2_V
+`define TT_UM_C061618G2_V
 
 // =========================================================================
 // CONDITIONAL PDK INTERFACE RESOLUTION
@@ -26,20 +29,6 @@
 `endif
 
 `default_nettype none
-
-// =========================================================================
-// STRUCTURAL CELL ISOLATION BUFFER
-// Placing a simple assignment inside a separate, explicit hardware module 
-// forces Yosys to create a hard hierarchical cell boundary in its graph.
-// This shatters the zero-delay loop circuit in formal tool memory, while
-// remaining a standard transparent wire pass-through for Cocotb.
-// =========================================================================
-module safe_wire_buffer (
-    input  wire A,
-    output wire Y
-);
-    assign Y = A;
-endmodule
 
 module tt_um_c061618g2 (
     input  wire [7:0] ui_in,    // Dedicated hardware inputs
@@ -70,3 +59,4 @@ module tt_um_c061618g2 (
 endmodule
 
 `default_nettype wire
+`endif
