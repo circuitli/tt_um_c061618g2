@@ -14,8 +14,8 @@
  * limitations under the License.
  */
  
-//`ifndef TT_UM_C061618G2_FORMAL_SV
-//`define TT_UM_C061618G2_FORMAL_SV
+`ifndef TT_UM_C061618G2_FORMAL_SV
+`define TT_UM_C061618G2_FORMAL_SV
 
 /// ==============================================================================
 // SECTION: TOP-LEVEL HARDWARE WRAPPER FORMAL PROPERTIES
@@ -112,4 +112,4 @@ bind tt_um_c061618g2 tt_um_c061618g2_formal i_tt_um_c061618g2_formal (
 );
 
 `default_nettype wire
-//`endif
+`endif
