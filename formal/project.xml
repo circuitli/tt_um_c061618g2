@@ -4,7 +4,7 @@
 	<!-- DYNAMIC PDK PATH INJECTION                                          -->
 	<!-- Maps the standard slow-corner timing models from your PDK root      -->
 	<!-- =================================================================== -->
-	<var name="CircuitSettings.gateLibrary" value="${PDK_ROOT}/ihp-sg13g2/libs.ref/sg13g2_stdcell/lib/sg13g2_stdcell_slow.lib"/>
+	<var name="CircuitSettings.gateLibrary" value="${PDK_ROOT}/${PDK_NAME}/libs.ref/${CELL_PREFIX}_stdcell/lib/${CELL_PREFIX}_stdcell_slow.lib"/>
 	<var name="CircuitSettings.calcDelay" value="true"/>
 
 	<!-- =================================================================== -->
