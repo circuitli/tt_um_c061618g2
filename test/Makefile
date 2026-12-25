@@ -3,12 +3,26 @@
 
 # defaults
 SIM ?= icarus
-FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 MACROS_DIR     := macros
 PROJECT_SOURCES = project.v
-#COMPILE_ARGS += -g2012
+SUBPROJECT_ROOT = $(abspath $(PWD)/../deps/c061618g2)
+VERILOG_INCLUDE_DIRS += $(SUBPROJECT_ROOT)
+
+# PDK family: ihp-sg13cmos5l -> cell prefix sg13cmos5l
+PDK ?= ihp-sg13cmos5l
+PDK_CELL_PREFIX = $(patsubst ihp-%,%,$(PDK))
+PDK_LIBS_REF = $(PDK_ROOT)/$(PDK)/libs.ref
+
+RAW_PDK_CELLS = $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_stdcell.v
+CLEAN_LOCAL_CELLS = $(CURDIR)/stdcell_functional.v
+
+# Build the cleaned stdcell lib only if the PDK actually exists on this runner
+ifneq ($(wildcard $(RAW_PDK_CELLS)),)
+    $(shell sed '/ifnone/d' $(RAW_PDK_CELLS) > $(CLEAN_LOCAL_CELLS))
+endif
+
 # =========================================================================
 # PRECISE SYSTEMVERILOG EXTENSION SCAN FIX
 # This explicitly forces Icarus to search for and parse '.v' files 
@@ -16,78 +30,44 @@ PROJECT_SOURCES = project.v
 # =========================================================================
 COMPILE_ARGS += -Y .v
 
-# Fallback to your local formal project copy if PDK_ROOT isn't defined on Windows
-#PDK_ROOT ?= $(PWD)/formal
-RAW_PDK_CELLS = $(PDK_ROOT)/ihp-sg13g2/libs.ref/sg13g2_stdcell/verilog/sg13g2_stdcell.v
+# =========================================================================
+# COMMON SOURCE LIST — both simulators get the same RTL sources.
+# =========================================================================
+ifneq ($(GATES),yes)
+    SIM_BUILD = sim_build/rtl
 
+    VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
+    VERILOG_SOURCES += $(wildcard $(PWD)/../$(MACROS_DIR)/nl/*.v)
+
+    # Only add the cell lib if it was actually produced above
+    ifneq ($(wildcard $(CLEAN_LOCAL_CELLS)),)
+        VERILOG_SOURCES += $(CLEAN_LOCAL_CELLS)
+    endif
+else
+    SIM_BUILD = sim_build/gl
+    COMPILE_ARGS += -DGL_TEST -DFUNCTIONAL -DSIM
+    VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
+    VERILOG_SOURCES += $(wildcard $(PWD)/../$(MACROS_DIR)/nl/*.v)
+    # Newer PDK versions ship the UDP (user-defined primitive) models in a separate file
+    VERILOG_SOURCES += $(wildcard $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_udp.v)
+    VERILOG_SOURCES += $(RAW_PDK_CELLS)
+endif
+
+COMPILE_ARGS += -DCOCOTB_SIM
+
+# =========================================================================
+# SIMULATOR-SPECIFIC FLAGS ONLY
+# =========================================================================
 ifeq ($(SIM),verilator)
-    # 2. Feed the search search paths directly into Verilator's native -y system.
-    # This instructs Verilator to look across the entire OpenLane PDK directory tree 
-    # to automatically locate sg13g2.v and resolve the decoupling cells on its own.
-    COMPILE_ARGS += -y $(PWD) -y $(PWD)/../src
-    COMPILE_ARGS += -y /home/runner/.openlane/pdk/ihp-sg13g2/libs.ref/sg13g2/verilog
-    COMPILE_ARGS += -y /home/runner/.openlane/pdk/ihp-sg13g2/libs.ref/sg13g2_stdcell/verilog
-    COMPILE_ARGS += -y /opt/pdk/ihp-sg13g2/libs.ref/sg13g2/verilog
-    COMPILE_ARGS += -v $(RAW_PDK_CELLS)
-
-    # 3. CRITICAL FLAGS: Add -y to let Verilator discover your module dependencies,
-    # and turn off MODDUP to ignore duplicate standard cell models if they overlap.
-    COMPILE_ARGS += --timing -y $(PWD) -y $(PWD)/../src
+    COMPILE_ARGS += --timing --trace-fst --coverage
     COMPILE_ARGS += -Wno-fatal -Wno-UNOPTFLAT -Wno-BLKANDNBLK -Wno-MODDUP
 else ifeq ($(SIM),icarus)
-    COMPILE_ARGS += -DCOCOTB_SIM
-    # This allows Icarus to load real nanosecond timing data from the PDK.
-    # We pass the default typical timing corner resolution mapping:
-    COMPILE_ARGS += -Ttyp
-    # =========================================================================
-    # TIMESCALE RESOLUTION INJECTION
-    # This format uses the '+' syntax. It bypasses 'invalid option -- -' errors
-    # and locks the 1ps precision grid globally for BOTH RTL and GLS flows.
-    # =========================================================================
-    #COMPILE_ARGS += -timescale 1ns/1ps
-
-    # Define filenames
-    CLEAN_LOCAL_CELLS = $(CURDIR)/sg13g2_stdcell_functional.v
-
-    # 1. Create a local functional copy with the problematic lines deleted
-    $(shell sed '/ifnone/d' $(RAW_PDK_CELLS) > $(CLEAN_LOCAL_CELLS))
-
-    ifneq ($(GATES),yes)
-        # RTL simulation:
-        SIM_BUILD		= sim_build/rtl
-        
-        #2. Append compilation macros
-        COMPILE_ARGS += -DFUNCTIONAL -gno-specify
-
-        VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
-
-        # Append the path to your macro's internal gate-level netlist file
-        VERILOG_SOURCES += $(wildcard $(PWD)/../macros/nl/*.v)
-
-        VERILOG_SOURCES += $(CLEAN_LOCAL_CELLS)
-    else
-        # Gate level simulation:
-        SIM_BUILD		= sim_build/gl
-        COMPILE_ARGS    += -DGL_TEST
-        COMPILE_ARGS    += -DFUNCTIONAL
-        COMPILE_ARGS    += -DSIM
-
-        # this gets copied in by the GDS action workflow
-        VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
-
-        # Append the path to your macro's internal gate-level netlist file
-        VERILOG_SOURCES += $(wildcard $(PWD)/../macros/nl/*.v)
-
-        # 3. Strip the raw PDK path from the sources and append our clean local version instead
-        #VERILOG_SOURCES := $(filter-out $(RAW_PDK_CELLS) %sg13g2_stdcell.v, $(VERILOG_SOURCES))
-        #VERILOG_SOURCES += $(CLEAN_LOCAL_CELLS
-        VERILOG_SOURCES += $(RAW_PDK_CELLS)
-
-    endif
+    COMPILE_ARGS += -DFUNCTIONAL -gno-specify -Ttyp
+    #COMPILE_ARGS += -Y .v
 endif
 
 # Allow sharing configuration between design and testbench via `include`:
-COMPILE_ARGS 		+= -I..  -I$(SRC_DIR)
+COMPILE_ARGS += -I.. -I$(SRC_DIR)
 
 # Include the testbench sources:
 VERILOG_SOURCES += $(PWD)/tb.v
@@ -95,7 +75,7 @@ TOPLEVEL = tb
 COCOTB_TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix:
-MODULE              = test
+MODULE = test
 COCOTB_TEST_MODULES = test
 
 # include cocotb's make rules to take care of the simulator setup

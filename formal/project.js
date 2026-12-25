@@ -5,8 +5,24 @@
 // Disable the automated background directory scanning via the real framework API
 setConfigVar("VerilogImporter.searchPaths", "");
 
-var designFile = "../test/combined_netlist.v";
-var work = importCircuitVerilog(designFile, "tt_um_c061618g2");
+var designFile = java.lang.System.getenv("NETLIST_ABS");
+if (designFile == null) {
+    throw new Error("NETLIST_ABS env var not set — check workflow step env.");
+}
+if (!designFile.endsWith(".v")) {
+    throw new Error("NETLIST_ABS must point at a .v FILE, got: " + designFile +
+        " — resolve the netlist in the workflow step before exec.");
+}
+print("Import target: " + designFile);
+
+var work;
+try {
+    work = importCircuitVerilog(designFile, "tt_um_c061618g2tr_bypass");
+} catch (e) {
+    print("---- Verilog import exception ----");
+    print(e);
+    throw e;
+}
 
 if (work == null) {
     print("❌ ERROR: Failed to parse the top-level structural gate netlist.");
