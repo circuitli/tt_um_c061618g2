@@ -5,6 +5,8 @@ on:
     branches:
       - main
     paths:
+      - 'pdk.name'
+      - 'pdk.sha'
       - 'src/**'
       - 'test/**'
       - 'info.yaml'
@@ -21,18 +23,32 @@ on:
 # CONCURRENCY MANAGER (Cancels excessive outdated runs)
 # =========================================================================
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
         with:
           submodules: recursive  
+          clean: true
+
+      - name: Read PDK pin
+        id: pdk
+        run: |
+          PDK_SHA=$(tr -d '[:space:]' < pdk.sha)
+          PDK_NAME=$(tr -d '[:space:]' < pdk.name)
+          [[ "$PDK_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pdk.sha is not a valid SHA"; exit 1; }
+          [[ "$PDK_NAME" =~ ^(ihp-sg13g2|ihp-sg13cmos5l|gf180mcuD)$ ]] || { echo "::error::pdk.name is not a supported PDK"; exit 1; }
+          echo "PDK_SHA=$PDK_SHA" >> $GITHUB_OUTPUT
+          echo "PDK_NAME=$PDK_NAME" >> $GITHUB_OUTPUT
           
       # 🔍 1. EXTRACT RUN ID (Handles manual buttons natively)
       - name: Resolve Macro Run ID
@@ -40,31 +56,43 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -eo pipefail
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            echo "run_id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
+            RUN_ID="${{ github.event.workflow_run.id }}"
           else
-            # Finds the absolute latest successful macros workflow run ID natively via GitHub CLI
-            LATEST_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId')
-            echo "run_id=$LATEST_ID" >> $GITHUB_OUTPUT
+            RUN_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId' || true)
           fi
 
-        # 📦 2. SAFE GITHUB ARTIFACT DOWNLOADER (Bypasses v4 run-id 404 bugs)
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::notice::No successful 'macros' run found — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+          COUNT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+                    --jq '[.artifacts[] | select(.name=="precompiled-macros")] | length' || true)
+          if [ -z "$COUNT" ] || [ "$COUNT" -eq 0 ]; then
+            echo "::notice::Run $RUN_ID has no 'precompiled-macros' artifact (expired or empty) — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "have_macros=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download Precompiled Macro Artifacts
+        if: steps.resolve-id.outputs.have_macros == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ steps.resolve-id.outputs.run_id }}
         run: |
-          echo "Checking for macro artifacts in run: $RUN_ID..."
-          
-          # Attempt to download the artifact via GitHub CLI; suppress 404 failure code
-          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null; then
-            echo "Successfully loaded precompiled macros."
+          set -eo pipefail
+          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null \
+             && [ -n "$(ls -A macros/ 2>/dev/null)" ]; then
+            echo "Loaded precompiled macros:"
+            ls -R macros/
           else
-            echo "No macros directory found."
-            exit -1
-            #echo "No precompiled macros found or run doesn't exist yet. Creating empty layout placeholder."
-            # Touch a dummy file so the build flow downstream doesn't stall on a completely empty folder
-            #touch macros/.placeholder
+            echo "::notice::'precompiled-macros' not available — continuing without macros."
+            rm -rf macros/
           fi
 
       - name: Install iverilog
@@ -80,32 +108,43 @@ jobs:
       - name: Install Python packages
         shell: bash
         run: pip install -r test/requirements.txt
-  
-      - name: Install and Run PDK Downloader Directly
+
+      - name: Cache PDK clone
+        uses: actions/cache@v4
+        with:
+          path: pdk
+          key: pdk-clone-${{ steps.pdk.outputs.PDK_NAME }}-${{ steps.pdk.outputs.PDK_SHA }}
+
+      - name: Fetch and Link the PDK (pinned)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PDK_SHA: ${{ steps.pdk.outputs.PDK_SHA }}
+          PDK_NAME: ${{ steps.pdk.outputs.PDK_NAME }}
         run: |
-          # 1. Install ciel (the open-source IHP PDK version manager)
-          python3 -m pip install ciel
-          
-          # 2. Automatically retrieve the latest available version hash from IHP-Open-PDK
-          # This extracts the latest commit tracking string dynamically
-          LATEST_HASH=$(python3 -m ciel ls-remote --pdk-family ihp-sg13g2 | head -n 1 | awk '{print $1}')
-          echo "Activating IHP PDK Version Hash: $LATEST_HASH"
-          
-          # 3. Instruct ciel to pull down and enable the target build using that hash
-          python3 -m ciel enable --pdk-family ihp-sg13g2 "$LATEST_HASH"
-          
-          # 4. Create the flat path layout required by your simulations
-          mkdir -p /home/runner/pdk
-          
-          # 5. Locate where ciel placed the versioned directory assets and symlink it
-          CIEL_DIR=$(find /home/runner/ -type d -name "ihp-sg13g2" -path "*/versions/*" | head -n 1)
-          ln -s "$CIEL_DIR" /home/runner/pdk/ihp-sg13g2
-          
-          # 6. Export environment variables to expose paths to subsequent tools
-          echo "PDK_ROOT=/home/runner/pdk" >> $GITHUB_ENV
-          echo "PDK=ihp-sg13g2" >> $GITHUB_ENV
+          set -eo pipefail
+          # Cache hit: verify the pin, then just export the env vars
+          if [ -d pdk ] && [ "$(git -C pdk rev-parse HEAD)" = "$PDK_SHA" ]; then
+            echo "✅ PDK cache hit at pinned SHA"
+            echo "PDK_ROOT=${{ github.workspace }}/pdk" >> $GITHUB_ENV
+            echo "PDK=$PDK_NAME" >> $GITHUB_ENV
+            exit 0
+          fi
+          rm -rf pdk pdk_tmp
+          mkdir -p pdk
+          case "$PDK_NAME" in
+            ihp-sg13g2|ihp-sg13cmos5l) PDK_REPO="https://github.com/IHP-GmbH/IHP-Open-PDK.git" ;;
+            gf180mcuD)                 PDK_REPO="https://github.com/google/gf180mcu-pdk.git" ;;
+          esac
+          git clone --depth 1 "$PDK_REPO" pdk_tmp
+          cd pdk_tmp
+          git fetch --depth 1 origin "$PDK_SHA"
+          git checkout "$PDK_SHA"
+          git submodule update --init --recursive
+          mv "$PDK_NAME" ../pdk/
+          cd ..
+          rm -rf pdk_tmp
+          echo "PDK_ROOT=${{ github.workspace }}/pdk" >> $GITHUB_ENV
+          echo "PDK=$PDK_NAME" >> $GITHUB_ENV
 
       - name: Run tests
         run: |

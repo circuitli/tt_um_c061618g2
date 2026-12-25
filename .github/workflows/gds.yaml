@@ -5,12 +5,15 @@ on:
     branches:
       - main
     paths:
+      - 'shuttle.name'
+      - 'pdk.name'
+      - 'pdk.sha'
       - 'src/*.*'
+      - 'src/*/*.v'
+      - 'src/*/*.sv'
       - 'test/Makefile'
       - 'test/tb.*'
       - 'test/test.py'
-      - 'formal/project.js'
-      - 'formal/project.xml'
       - '.github/workflows/gds.yaml'
 
   workflow_run:
@@ -24,13 +27,19 @@ on:
 # CONCURRENCY MANAGER (Cancels excessive outdated runs)
 # =========================================================================
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   gds:
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
+    outputs:
+      shuttle: ${{ steps.pins.outputs.SHUTTLE }}
+      pdk_name: ${{ steps.pins.outputs.PDK_NAME }}
     steps:
       - name: checkout repo
         uses: actions/checkout@v6
@@ -40,50 +49,224 @@ jobs:
           # 2. Prevent stale build snapshots from sticking around
           clean: true 
 
+      - name: Read pins
+        id: pins
+        run: |
+          PDK_SHA=$(tr -d '[:space:]' < pdk.sha)
+          PDK_NAME=$(tr -d '[:space:]' < pdk.name)
+          SHUTTLE=$(tr -d '[:space:]' < shuttle.name)
+          [[ "$PDK_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pdk.sha invalid"; exit 1; }
+          [[ "$PDK_NAME" =~ ^(ihp-sg13g2|ihp-sg13cmos5l|gf180mcuD)$ ]] || { echo "::error::pdk.name is not a supported PDK"; exit 1; }
+          [[ "$SHUTTLE" =~ ^tt[a-z0-9]+$ ]] || { echo "::error::shuttle.name invalid"; exit 1; }
+          # Shuttle/PDK consistency: pairs that must not be crossed
+          case "$PDK_NAME/$SHUTTLE" in
+            ihp-sg13g2/ttihp*)     ;;
+            ihp-sg13cmos5l/ttihp*) ;;
+            gf180mcuD/ttgf*)       ;;
+            *) echo "::error::PDK '$PDK_NAME' does not match shuttle '$SHUTTLE'"; exit 1 ;;
+          esac
+          echo "PDK_NAME=$PDK_NAME" >> "$GITHUB_OUTPUT"
+          echo "PDK_SHA=$PDK_SHA" >> "$GITHUB_OUTPUT"
+          echo "SHUTTLE=$SHUTTLE" >> "$GITHUB_OUTPUT"
+
       # 🔍 1. EXTRACT RUN ID (Handles manual buttons natively)
       - name: Resolve Macro Run ID
         id: resolve-id
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -eo pipefail
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            echo "run_id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
+            RUN_ID="${{ github.event.workflow_run.id }}"
           else
-            # Finds the absolute latest successful macros workflow run ID natively via GitHub CLI
-            LATEST_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId')
-            echo "run_id=$LATEST_ID" >> $GITHUB_OUTPUT
+            RUN_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId' || true)
           fi
-                
-        # 📦 2. SAFE GITHUB ARTIFACT DOWNLOADER (Bypasses v4 run-id 404 bugs)
+
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::notice::No successful 'macros' run found — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+          COUNT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+                    --jq '[.artifacts[] | select(.name=="precompiled-macros")] | length' || true)
+          if [ -z "$COUNT" ] || [ "$COUNT" -eq 0 ]; then
+            echo "::notice::Run $RUN_ID has no 'precompiled-macros' artifact (expired or empty) — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "have_macros=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download Precompiled Macro Artifacts
+        if: steps.resolve-id.outputs.have_macros == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ steps.resolve-id.outputs.run_id }}
         run: |
-          echo "Checking for macro artifacts in run: $RUN_ID..."
-          
-          # Attempt to download the artifact via GitHub CLI; suppress 404 failure code
-          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null; then
-            echo "Successfully loaded precompiled macros."
+          set -eo pipefail
+          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null \
+             && [ -n "$(ls -A macros/ 2>/dev/null)" ]; then
+            echo "Loaded precompiled macros:"
+            ls -R macros/
           else
-            echo "No macros directory found."
-            exit -1
-            #echo "No precompiled macros found or run doesn't exist yet. Creating empty layout placeholder."
-            # Touch a dummy file so the build flow downstream doesn't stall on a completely empty folder
-            #touch macros/.placeholder
+            echo "::notice::'precompiled-macros' not available — continuing without macros."
+            rm -rf macros/
           fi
 
       - name: Build GDS
-        uses: TinyTapeout/tt-gds-action@ttihp26b
+        uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
-          pdk: ihp-sg13g2
+          pdk: ${{ steps.pins.outputs.PDK_NAME }}
+
+  pdk-drift-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Resolve tt-gds-action ref from gds.yaml
+        id: actionref
+        run: |
+          set -euo pipefail
+          REF=$(grep -hoE 'TinyTapeout/tt-gds-action@[A-Za-z0-9._-]+' .github/workflows/gds.yaml \
+            | head -n 1 | cut -d@ -f2 || true)
+          [[ -n "$REF" ]] || { echo "::error::No TinyTapeout/tt-gds-action@<ref> found in gds.yaml"; exit 1; }
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Auditing tt-gds-action@${REF}"
+
+      - name: Extract bundled LibreLane version from action.yml
+        id: librelane
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTION_REF: ${{ steps.actionref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          gh api "repos/TinyTapeout/tt-gds-action/contents/action.yml?ref=${ACTION_REF}" \
+            --jq '.content' | base64 -d > action.yml
+          # Dump the librelane-version input block for the audit trail
+          sed -n '/librelane-version/,/required/p' action.yml | sed 's/^/    /'
+
+          # Extract the default of the librelane-version input ONLY
+          BUNDLED=$(awk '
+            /^  librelane-version:/ {inblk=1; next}
+            /^[^ ]/ {inblk=0}                      # left the input block
+            inblk && /^ *default:/ {
+              gsub(/^ *default: *[\x27"]/, ""); gsub(/[\x27"].*$/, ""); print; exit
+            }
+          ' action.yml)
+
+          [[ -n "$BUNDLED" ]] || {
+            echo "::error::Could not resolve the librelane-version input default from action.yml — read the dump above and pin it manually."
+            exit 1
+          }
+          [[ "$BUNDLED" =~ ^[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*$ ]] || {
+            echo "::error::Extracted LibreLane version '${BUNDLED}' is not a version string — extraction is anchored to the wrong input block."
+            exit 1
+          }
+          echo "version=$BUNDLED" >> "$GITHUB_OUTPUT"
+          echo "✅ tt-gds-action@${ACTION_REF} defaults LibreLane to ${BUNDLED}"
+
+      - name: Resolve PDK SHA from tt template submodule
+        id: pdksha
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTION_REF: ${{ steps.actionref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # Explicit repo name — never derive it from the ref by regex
+          TEMPLATE="TinyTapeout/tinytapeout-ihp-27a"
+          echo "Template repo: ${TEMPLATE}"
+          SHA=$(gh api "repos/${TEMPLATE}/git/trees/HEAD" \
+            --jq '.tree[] | select(.path=="IHP-Open-PDK") | .sha' || true)
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::No 40-char IHP-Open-PDK submodule SHA found in ${TEMPLATE} — resolve it manually."
+            exit 1
+          }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "✅ Template pins IHP-Open-PDK @ ${SHA}"
+
+      - name: Compare pdk.sha against the template submodule pin
+        env:
+          BUNDLED_SHA: ${{ steps.pdksha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          PINNED=$(tr -d '[:space:]' < pdk.sha)
+          if [ "$PINNED" != "$BUNDLED_SHA" ]; then
+            echo "::error::PDK drift: pdk.sha (${PINNED}) != IHP-Open-PDK submodule pin in the tt template (${BUNDLED_SHA})."
+            exit 1
+          fi
+          echo "✅ pdk.sha matches the template's IHP-Open-PDK submodule pin."
+
+      - name: Compare macros.yaml LIBRELANE_VERSION against the action bundle
+        env:
+          BUNDLED_LL: ${{ steps.librelane.outputs.version }}
+        run: |
+          set -euo pipefail
+          MACRO_LL=$(grep -oE 'LIBRELANE_VERSION: *"[0-9A-Za-z._-]+"' .github/workflows/macros.yaml \
+            | head -n 1 | cut -d'"' -f2 || true)
+          [[ -n "$MACRO_LL" ]] || {
+            echo "::error::No LIBRELANE_VERSION found in macros.yaml"; exit 1;
+          }
+          if [ "$MACRO_LL" != "$BUNDLED_LL" ]; then
+            echo "::error::LibreLane drift: macros.yaml pins ${MACRO_LL}, tt-gds-action bundles ${BUNDLED_LL}. Align macros.yaml."
+            exit 1
+          fi
+          echo "✅ macros.yaml LibreLane ${MACRO_LL} matches the action bundle."
+
+  topmetal-check:
+    needs: gds
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Download GDS artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eo pipefail
+          # tt_submission is produced by the gds job of THIS run
+          # (needs: gds). Never resolve it from workflow_run — that ID
+          # points at the triggering macros run, which has no GDS.
+          RUN_ID="${{ github.run_id }}"
+          gh run download "$RUN_ID" --name tt_submission --dir gds_drop/
+          echo "Downloaded tt_submission from run $RUN_ID"
+
+      - name: Count TopMetal1 shapes
+        env:
+          KLAYOUT_VERSION: "0.30.14"
+        run: |
+          set -euo pipefail
+          pip install "klayout==${KLAYOUT_VERSION}"
+          GDS=$(find gds_drop -name '*.gds' -printf '%s %p\n' | sort -rn | sed -n '1s/^[0-9]* //p')
+          [ -n "$GDS" ] || { echo "::error::No GDS in tt_submission"; exit 1; }
+          echo "Auditing: $GDS"
+          python - "$GDS" <<'EOF'
+          import sys, klayout.db as db
+          ly = db.Layout()
+          ly.read(sys.argv[1])
+          for name, layer, datatype in [("TopMetal1", 126, 0), ("TopMetal2", 134, 0)]:
+              ii = ly.find_layer(layer, datatype)
+              n = 0
+              if ii is not None:
+                  n = sum(ly.cell(c).shapes(ii).size() for c in range(ly.cells()))
+              print(f"{name} ({layer}/{datatype}): {n} shapes")
+              if n != 0:
+                  print(f"::error::{name} contains {n} shapes — TT reserves it for the chip-level grid; PDN profile regressed.")
+                  sys.exit(1)
+          print("✅ No TopMetal1/TopMetal2 shapes in project GDS.")
+          EOF
 
   precheck:
     needs: gds
     runs-on: ubuntu-24.04
     steps:
       - name: Run Tiny Tapeout Precheck
-        uses: TinyTapeout/tt-gds-action/precheck@ttihp26b
+        uses: TinyTapeout/tt-gds-action/precheck@ttihp27a
+        with:
+          pdk: ${{ needs.gds.outputs.pdk_name }}
           
   gl_test:
     needs: gds
@@ -97,41 +280,56 @@ jobs:
           # 2. Prevent stale build snapshots from sticking around
           clean: true 
 
-      # 🔍 1. EXTRACT RUN ID (Handles manual buttons natively)
+      # 🔍 1. EXTRACT RUN ID + VERIFY ARTIFACT PRESENCE
       - name: Resolve Macro Run ID
         id: resolve-id
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -eo pipefail
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            echo "run_id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
+            RUN_ID="${{ github.event.workflow_run.id }}"
           else
-            # Finds the absolute latest successful macros workflow run ID natively via GitHub CLI
-            LATEST_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId')
-            echo "run_id=$LATEST_ID" >> $GITHUB_OUTPUT
+            RUN_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId' || true)
           fi
 
-       # 📦 2. SAFE GITHUB ARTIFACT DOWNLOADER (Bypasses v4 run-id 404 bugs)
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::notice::No successful 'macros' run found — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+          COUNT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+                    --jq '[.artifacts[] | select(.name=="precompiled-macros")] | length' || true)
+          if [ -z "$COUNT" ] || [ "$COUNT" -eq 0 ]; then
+            echo "::notice::Run $RUN_ID has no 'precompiled-macros' artifact (expired or empty) — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "have_macros=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download Precompiled Macro Artifacts
+        if: steps.resolve-id.outputs.have_macros == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ steps.resolve-id.outputs.run_id }}
         run: |
-          echo "Checking for macro artifacts in run: $RUN_ID..."
-          
-          # Attempt to download the artifact via GitHub CLI; suppress 404 failure code
-          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null; then
-            echo "Successfully loaded precompiled macros."
+          set -eo pipefail
+          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null \
+             && [ -n "$(ls -A macros/ 2>/dev/null)" ]; then
+            echo "Loaded precompiled macros:"
+            ls -R macros/
           else
-            echo "No macros directory found."
-            exit -1
-            #echo "No precompiled macros found or run doesn't exist yet. Creating empty layout placeholder."
-            # Touch a dummy file so the build flow downstream doesn't stall on a completely empty folder
-            #touch macros/.placeholder
+            echo "::notice::'precompiled-macros' not available — continuing without macros."
+            rm -rf macros/
           fi
 
       - name: GL test
-        uses: TinyTapeout/tt-gds-action/gl_test@ttihp26b
+        uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
+        with:
+          pdk: ${{ needs.gds.outputs.pdk_name }}
+
 
   viewer:
     needs: [gds]
@@ -140,6 +338,9 @@ jobs:
       pages: write # to deploy to Pages
       id-token: write # to verify the deployment originates from an appropriate source
     steps:
-      - uses: TinyTapeout/tt-gds-action/viewer@ttihp26b
+      - name: GDS Viewer
+        uses: TinyTapeout/tt-gds-action/viewer@ttihp27a
+        with:
+          pdk: ${{ needs.gds.outputs.pdk_name }}
 
   

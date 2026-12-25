@@ -5,6 +5,8 @@ on:
     branches:
       - main
     paths:
+      - 'pdk.name'
+      - 'pdk.sha'
       - 'Makefile'
       - 'src/*/**'
       - 'openlane/*/*.*'
@@ -17,28 +19,45 @@ on:
 # CONCURRENCY MANAGER (Cancels excessive outdated runs)
 # =========================================================================
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
+env:
+  # Match the LibreLane bundled inside tt-gds-action@ttihp27a.
+  LIBRELANE_VERSION: "3.1.0"
 
 jobs:
   # STEP 1: Independent job to build your macro abstracts
   macros:
     #if: false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           # 1. Pull down the structure completely
           submodules: recursive
           # 2. Tell Git to aggressively pull the cutting-edge remote branch files
-          submodules-remote: true
+          # submodules-remote: true
           # 3. Pull the entire Git history so no shallow tracking blocks updates
           fetch-depth: 0
           # 4. Prevent stale build snapshots from sticking around
           clean: true 
 
-       # Step 2: Query the workspace filesystem to verify if the Makefile exists
+      - name: Advance submodules to remote tracking branch
+        run: git submodule update --recursive
+
+      - name: Read PDK pin
+        id: pdk
+        run: |
+          PDK_SHA=$(tr -d '[:space:]' < pdk.sha)
+          PDK_NAME=$(tr -d '[:space:]' < pdk.name)
+          [[ "$PDK_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pdk.sha is not a valid SHA"; exit 1; }
+          [[ "$PDK_NAME" =~ ^(ihp-sg13g2|ihp-sg13cmos5l|gf180mcuD)$ ]] || { echo "::error::pdk.name is not a supported PDK"; exit 1; }
+          echo "PDK_SHA=$PDK_SHA" >> $GITHUB_OUTPUT
+          echo "PDK_NAME=$PDK_NAME" >> $GITHUB_OUTPUT
+
+       # Step 3: Query the workspace filesystem to verify if the Makefile exists
       - name: Check for Makefile presence
         id: check_makefile
         run: |
@@ -48,62 +67,105 @@ jobs:
             echo "exists=false" >> $GITHUB_OUTPUT
           fi
 
-      - name: Fetch and Link IHP PDK dev Branch Directly
+      - name: Cache PDK clone
+        uses: actions/cache@v4
+        with:
+          path: pdk
+          key: pdk-clone-${{ steps.pdk.outputs.PDK_NAME }}-${{ steps.pdk.outputs.PDK_SHA }}
+
+      - name: Fetch and Link the PDK (pinned)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PDK_SHA: ${{ steps.pdk.outputs.PDK_SHA }}
+          PDK_NAME: ${{ steps.pdk.outputs.PDK_NAME }}
         run: |
           set -eo pipefail
-
-          # 1. Define clean workspace target directory variables
-          export TARGET_PDK_DIR="${{ github.workspace }}/pdk"
-          export TEMP_CLONE_DIR="${{ github.workspace }}/pdk_tmp"
-          
-          rm -rf "$TARGET_PDK_DIR" "$TEMP_CLONE_DIR"
-          mkdir -p "$TARGET_PDK_DIR"
-          
-          echo "📥 Performing native source clone..."
-          # 2. Clone the full repository structure to a temporary folder
-          git clone --branch dev --depth 1 --recurse-submodules https://github.com/IHP-GmbH/IHP-Open-PDK.git "$TEMP_CLONE_DIR"
-          
-          echo "📁 Moving internal process folder to eliminate double nesting..."
-          # 3. Move the internal process folder directly to where LibreLane expects it
-          # This extracts 'ihp-pdk_repo/ihp-sg13g2' straight to 'pdk/ihp-sg13g2'
-          mv "$TEMP_CLONE_DIR/ihp-sg13g2" "$TARGET_PDK_DIR/"
-          
-          # 4. Clean up the empty temporary download directory
-          rm -rf "$TEMP_CLONE_DIR"
-          
-          # 5. Export environment tracking configurations
-          echo "PDK_ROOT=$TARGET_PDK_DIR" >> $GITHUB_ENV
-          echo "PDK=ihp-sg13g2" >> $GITHUB_ENV
-
+          # Cache hit: verify the pin, then just export the env vars
+          if [ -d pdk ] && [ "$(git -C pdk rev-parse HEAD)" = "$PDK_SHA" ]; then
+            echo "✅ PDK cache hit at pinned SHA"
+            echo "PDK_ROOT=${{ github.workspace }}/pdk" >> $GITHUB_ENV
+            echo "PDK=$PDK_NAME" >> $GITHUB_ENV
+            exit 0
+          fi
+          rm -rf pdk pdk_tmp
+          mkdir -p pdk
+          case "$PDK_NAME" in
+            ihp-sg13g2|ihp-sg13cmos5l) PDK_REPO="https://github.com/IHP-GmbH/IHP-Open-PDK.git" ;;
+            gf180mcuD)                 PDK_REPO="https://github.com/google/gf180mcu-pdk.git" ;;
+          esac
+          git clone --depth 1 "$PDK_REPO" pdk_tmp
+          cd pdk_tmp
+          git fetch --depth 1 origin "$PDK_SHA"
+          git checkout "$PDK_SHA"
+          git submodule update --init --recursive
+          mv "$PDK_NAME" ../pdk/
+          cd ..
+          rm -rf pdk_tmp
+          echo "PDK_ROOT=${{ github.workspace }}/pdk" >> $GITHUB_ENV
+          echo "PDK=$PDK_NAME" >> $GITHUB_ENV
 
       # Hardens the macros sub-config natively
       - name: 🔨 Compile Internal Hard Macros Natively
         if: steps.check_makefile.outputs.exists == 'true'
         shell: bash
         env:
-          PDK_ROOT: ${{ github.workspace }}/pdk
-          PDK_TARGET: ihp-sg13g2
+          PDK: ${{ steps.pdk.outputs.PDK_NAME }}
+          PDK_TARGET: ${{ steps.pdk.outputs.PDK_NAME }}
+          LIBRELANE_VERSION: ${{ env.LIBRELANE_VERSION }}
         run: |
           set -eo pipefail
+
+          # Verification:
+          #grep -rn 'TopMetal' \
+          #  "$PDK_ROOT/ihp-sg13cmos5l/libs.tech/klayout/tech/sg13cmos5l.map" \
+          #  "$PDK_ROOT/ihp-sg13cmos5l/libs.tech/klayout/tech/sg13cmos5l.lyt" 2>/dev/null || true
+          # Record the (layer, datatype) for both metals in tt-spec.md and only then
+          # trust the 13/68, 13/69 gate as a PDN-regression tripwire.
+
+          # Iterate over whatever PDKs are actually installed at PDK_ROOT — no hardcoded list.
+          for pdk_path in "$PDK_ROOT"/*/; do
+            pdk=$(basename "$pdk_path")
+            # Derive the stdcell library name per family
+            case "$pdk" in
+              ihp-*)     CELL_PREFIX="${pdk#ihp-}" ;;                     # sg13g2 / sg13cmos5l
+              gf180mcuD) CELL_PREFIX="gf180mcu_fd_sc_mcu7t5v0" ;;
+              *)         CELL_PREFIX="$pdk" ;;
+            esac
+            STDCELL_LEF="$PDK_ROOT/$pdk/libs.ref/$CELL_PREFIX\_stdcell/lef/$CELL_PREFIX\_stdcell.lef"
+
+            echo "=== $pdk ==="
+            echo "--- SITE (row geometry) ---"
+            if [ -f "$STDCELL_LEF" ]; then
+              grep -A4 "^SITE" "$STDCELL_LEF" | head -6
+            else
+              echo "::warning::stdcell LEF not at $STDCELL_LEF — searching:"
+              find "$PDK_ROOT/$pdk/libs.ref" -name "*.lef" 2>/dev/null | grep -i stdcell | head
+            fi
+
+            echo "--- PDN defaults in librelane config.tcl ---"
+            CFG="$PDK_ROOT/$pdk/libs.tech/librelane/config.tcl"
+            if [ -f "$CFG" ]; then
+              grep -nE "FP_PDN|PDN_(V|H)(WIDTH|PITCH|OFFSET)" "$CFG"
+            else
+              echo "::warning::config.tcl not at $CFG — searching:"
+              find "$PDK_ROOT/$pdk/libs.tech" -name "config.tcl" 2>/dev/null | head
+            fi
+          done
+
           echo "🚀 Native macro hardening..."
 
           # Execute make exactly once and record the numeric status code
+          set +e
           make
           make_exit_code=$?
-          make ensure
-        
-          # Re-enable standard safe exit constraints
           set -e
-        
-          echo "🔍 Evaluating tool execution status... (Code: $make_exit_code)"
-        
+
           if [ $make_exit_code -ne 0 ]; then
             echo "❌ ERROR: The hardening step returned a non-zero exit status!"
             exit $make_exit_code
           fi
-        
+
+          make ensure
           echo "🎉 Macro compilation passed validation checks completely!"
 
       - name: Print LVS Log Directly to Terminal
@@ -118,9 +180,60 @@ jobs:
           echo "=== SEARCHING FOR MAGIC DRC LOGS ==="
           find . -name "*.magic.drc" -exec echo "--- FILE: {} ---" \; -exec head -n 50 {} \;
 
+          echo "=== GEOMETRY CHECK ==="
+          set -u
+          PDK_NAME=$(tr -d '[:space:]' < pdk.name)
+          case "$PDK_NAME" in
+            ihp-*)     CELL_PREFIX="${PDK_NAME#ihp-}" ;;
+            gf180mcuD) CELL_PREFIX="gf180mcu_fd_sc_mcu7t5v0" ;;
+            *)         CELL_PREFIX="$PDK_NAME" ;;
+          esac
+          PDK_DIR="$PDK_ROOT/$PDK_NAME"
+          LEF_DIR="$PDK_DIR/libs.ref/${CELL_PREFIX}_stdcell/lef"
+
+          echo "PDK=$PDK_NAME  CELL_PREFIX=$CELL_PREFIX"
+
+          echo "=== stdcell LEF ==="
+          if [ -f "$LEF_DIR/${CELL_PREFIX}_stdcell.lef" ]; then
+            echo "--- SITE (row geometry) ---"
+            grep -A4 "^SITE" "$LEF_DIR/${CELL_PREFIX}_stdcell.lef" | head -6
+            echo "--- power pins (authoritative followpin pitch) ---"
+            grep -B3 -A8 "USE POWER" "$LEF_DIR/${CELL_PREFIX}_stdcell.lef" | head -40
+          else
+            echo "::warning::stdcell LEF not at $LEF_DIR — searching:"
+            find "$PDK_DIR/libs.ref" -name "*.lef" 2>/dev/null | grep -i stdcell | head
+          fi
+
+          echo "=== tech LEF (discover, don't guess) ==="
+          TECH_LEF=$(find "$PDK_DIR" -name "*_tech.lef" -o -name "*.tlef" 2>/dev/null | head -1)
+          if [ -n "$TECH_LEF" ]; then
+            echo "tech LEF: $TECH_LEF"
+            grep -B2 -A10 "LAYER Metal1" "$TECH_LEF" | grep -iE "pitch|direction|width" | head
+          else
+            echo "::warning::no tech LEF found under $PDK_DIR"
+          fi
+
+          echo "=== librelane config.tcl PDN defaults ==="
+          CFG="$PDK_DIR/libs.tech/librelane/config.tcl"
+          if [ -f "$CFG" ]; then
+            grep -nE "FP_PDN|PDN_(V|H)(WIDTH|PITCH|OFFSET)" "$CFG"
+          else
+            echo "::warning::config.tcl not at $CFG — searching:"
+            find "$PDK_DIR/libs.tech" -name "config.tcl" 2>/dev/null | head
+          fi
+
+          echo "=== PDN grid actually built (latest failing run) ==="
+          PDN_LOG=$(find ./openlane -name "openroad-generatepdn.log" 2>/dev/null | sort | tail -1)
+          if [ -n "$PDN_LOG" ]; then
+            echo "log: $PDN_LOG"
+            grep -iE "pitch|offset|followpin|rail|grid|stripe" "$PDN_LOG" | head -40
+          else
+            echo "::warning::no openroad-generatepdn.log found under ./openlane"
+          fi
+
       - name: Upload LVS & DRC Logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macro-signoff-logs
           path: |
@@ -128,7 +241,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: 💾 Upload Macro Abstract Views for Top-Level Assembly
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: precompiled-macros
           path: macros/
