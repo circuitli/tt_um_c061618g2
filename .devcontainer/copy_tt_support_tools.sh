@@ -1,6 +1,1 @@
-#! /bin/sh
-
-if [ ! -L tt ]; then
-    cp -R /ttsetup/tt-support-tools tt
-    cd tt && git pull && cd ..
-fi
+../deps/c061618g2/.devcontainer/copy_tt_support_tools.sh
