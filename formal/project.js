@@ -17,7 +17,7 @@ print("Import target: " + designFile);
 
 var work;
 try {
-    work = importCircuitVerilog(designFile, "tt_um_c061618g2tr_bypass");
+    work = importCircuitVerilog(designFile, "tt_um_c061618g2");
 } catch (e) {
     print("---- Verilog import exception ----");
     print(e);
