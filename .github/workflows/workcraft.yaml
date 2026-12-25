@@ -5,6 +5,11 @@ on:
     branches:
       - main
     paths:
+      - 'pdk.name'
+      - 'pdk.sha'
+      - 'formal/project.js'
+      - 'formal/project.xml'
+      - 'src/**'
       - '.github/workflows/workcraft.yaml'
 
   workflow_run:
@@ -18,17 +23,39 @@ on:
 # CONCURRENCY MANAGER (Cancels excessive outdated runs)
 # =========================================================================
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  WORKCRAFT_REF: "0bd07ea1e2b9a005baefc9028cfccec7971f7019"
+
 jobs:
+  dedup:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Skip if a gds run for this SHA is pending
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PENDING=$(gh run list --workflow=gds.yaml --commit=${{ github.sha }} \
+            --json status -q '[.[] | select(.status != "completed")] | length' || true)
+          if [ "${PENDING:-0}" -gt 0 ]; then
+            echo "::notice::gds run for this SHA still pending — workflow_run will re-verify with the netlist."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
   workcraft:
-    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    needs: dedup
+    if: ${{ always() && (needs.dedup.result == 'skipped' || needs.dedup.outputs.skip != 'true') }}
     runs-on: ubuntu-24.04
     # Grant explicit API permission to read actions history and list artifacts
-    #permissions:
-      #actions: read
-      #contents: read
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v6
@@ -38,37 +65,66 @@ jobs:
           # 2. Prevent stale build snapshots from sticking around
           clean: true 
 
-       # 🔍 1. EXTRACT RUN ID (Handles manual buttons natively)
+      - name: Read PDK pin
+        id: pdk
+        run: |
+          PDK_SHA=$(tr -d '[:space:]' < pdk.sha)
+          PDK_NAME=$(tr -d '[:space:]' < pdk.name)
+          [[ "$PDK_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pdk.sha is not a valid SHA"; exit 1; }
+          [[ "$PDK_NAME" =~ ^[a-z0-9-]+$ ]] || { echo "::error::pdk.name is not a valid family name"; exit 1; }
+          echo "PDK_SHA=$PDK_SHA" >> $GITHUB_OUTPUT
+          echo "PDK_NAME=$PDK_NAME" >> $GITHUB_OUTPUT
+
+      # 🔍 1. RESOLVE RUN ID + DIAGNOSE ARTIFACT PRESENCE (no more blind exit 1)
       - name: Resolve Macro Run ID
         id: resolve-id
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -eo pipefail
+
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            echo "run_id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
+            RUN_ID="${{ github.event.workflow_run.id }}"
           else
-            # Finds the absolute latest successful macros workflow run ID natively via GitHub CLI
-            LATEST_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId')
-            echo "run_id=$LATEST_ID" >> $GITHUB_OUTPUT
+            # Latest successful macros run that still EXPOSES the artifact
+            # (expired artifacts are hidden from the API since 2026-09-24,
+            #  so a run that lists 0 artifacts is unusable — skip it).
+            RUN_ID=$(gh run list --workflow="macros.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId' || true)
+          fi
+
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::notice::No successful 'macros' run found — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+          # Verify the artifact actually exists and is downloadable BEFORE the
+          # download step, so failures are explicit, not a swallowed 404.
+          COUNT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+                    --jq '[.artifacts[] | select(.name=="precompiled-macros")] | length' || true)
+          if [ -z "$COUNT" ] || [ "$COUNT" -eq 0 ]; then
+            echo "::notice::Run $RUN_ID has no 'precompiled-macros' artifact (expired, or uploaded with if-no-files-found:ignore from an empty macros/) — proceeding macro-less."
+            echo "have_macros=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "have_macros=true" >> "$GITHUB_OUTPUT"
           fi
                 
-        # 📦 2. SAFE GITHUB ARTIFACT DOWNLOADER (Bypasses v4 run-id 404 bugs)
+      # 📦 2. DOWNLOAD (skipped entirely when the resolver said macro-less)
       - name: Download Precompiled Macro Artifacts
+        if: steps.resolve-id.outputs.have_macros == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ steps.resolve-id.outputs.run_id }}
         run: |
-          echo "Checking for macro artifacts in run: $RUN_ID..."
-          
-          # Attempt to download the artifact via GitHub CLI; suppress 404 failure code
-          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null; then
-            echo "Successfully loaded precompiled macros."
+          set -eo pipefail
+          if gh run download "$RUN_ID" --name precompiled-macros --dir macros/ 2>/dev/null \
+             && [ -n "$(ls -A macros/ 2>/dev/null)" ]; then
+            echo "Loaded precompiled macros:"
+            ls -R macros/
           else
-            echo "No macros directory found."
-            exit -1
-            #echo "No precompiled macros found or run doesn't exist yet. Creating empty layout placeholder."
-            # Touch a dummy file so the build flow downstream doesn't stall on a completely empty folder
-            #touch macros/.placeholder
+            echo "::notice::'precompiled-macros' not available — continuing without macros."
+            rm -rf macros/
           fi
 
        # 🔍 1. EXTRACT RUN ID (Handles manual buttons natively)
@@ -80,71 +136,84 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
             echo "run_id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
           else
-            # Finds the absolute latest successful macros workflow run ID natively via GitHub CLI
-            LATEST_GDS=$(gh run list --workflow="gds.yaml" --status=success --limit=1 --json databaseId -q '.[0].databaseId')
+            LATEST_GDS=$(gh run list --workflow="gds.yaml" --commit=${{ github.sha }} \
+              --status=success --limit=1 --json databaseId -q '.[0].databaseId' || true)
+            if [ -z "$LATEST_GDS" ] || [ "$LATEST_GDS" = "null" ]; then
+              LATEST_GDS=$(gh run list --workflow="gds.yaml" --status=success --limit=1 \
+                --json databaseId -q '.[0].databaseId' || true)
+            fi
             echo "run_id=$LATEST_GDS" >> $GITHUB_OUTPUT
           fi
 
-      # 📦 2. SAFE GITHUB ARTIFACT DOWNLOADER (Bypasses v4 run-id 404 bugs)
       - name: Download GDS Artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ steps.gds-resolve-id.outputs.run_id }}
         run: |
-          echo "Checking for GDS artifacts in run: $RUN_ID..."
-          
-          # Attempt to download the artifact via GitHub CLI; suppress 404 failure code
-          if gh run download "$RUN_ID" --name tt_submission --dir gds_drop/ 2>/dev/null; then
-            echo "Successfully loaded GDS."
-          else
-            echo "No gds_drop directory found."
-            exit -1
-            #echo "No precompiled macros found or run doesn't exist yet. Creating empty layout placeholder."
-            # Touch a dummy file so the build flow downstream doesn't stall on a completely empty folder
-            #touch macros/.placeholder
+          set -eo pipefail
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::error::No successful gds run with a 'tt_submission' artifact found."
+            exit 1
           fi
+          COUNT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+                    --jq '[.artifacts[] | select(.name=="tt_submission")] | length' || true)
+          if [ -z "$COUNT" ] || [ "$COUNT" -eq 0 ]; then
+            echo "::error::Run $RUN_ID has no 'tt_submission' artifact."
+            exit 1
+          fi
+          gh run download "$RUN_ID" --name tt_submission --dir gds_drop/
 
-      - name: Fetch and Link IHP PDK dev Branch Directly
+      - name: Cache PDK clone
+        uses: actions/cache@v4
+        with:
+          path: pdk
+          key: pdk-clone-${{ steps.pdk.outputs.PDK_NAME }}-${{ steps.pdk.outputs.PDK_SHA }}
+
+      - name: Fetch and Link the PDK (pinned)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PDK_SHA: ${{ steps.pdk.outputs.PDK_SHA }}
+          PDK_NAME: ${{ steps.pdk.outputs.PDK_NAME }}
         run: |
           set -eo pipefail
+          # Cache hit: verify the pin, then just export the env vars
+          if [ -d pdk ] && [ "$(git -C pdk rev-parse HEAD)" = "$PDK_SHA" ]; then
+            echo "✅ PDK cache hit at pinned SHA"
+            echo "PDK_ROOT=${{ github.workspace }}/pdk" >> $GITHUB_ENV
+            echo "PDK=$PDK_NAME" >> $GITHUB_ENV
+            exit 0
+          fi
+          rm -rf pdk pdk_tmp
+          mkdir -p pdk
+          case "$PDK_NAME" in
+            ihp-sg13g2|ihp-sg13cmos5l) PDK_REPO="https://github.com/IHP-GmbH/IHP-Open-PDK.git" ;;
+            gf180mcuD)                 PDK_REPO="https://github.com/google/gf180mcu-pdk.git" ;;
+          esac
+          git clone --depth 1 "$PDK_REPO" pdk_tmp
+          cd pdk_tmp
+          git fetch --depth 1 origin "$PDK_SHA"
+          git checkout "$PDK_SHA"
+          git submodule update --init --recursive
+          mv "$PDK_NAME" ../pdk/
+          cd ..
+          rm -rf pdk_tmp
+          echo "PDK_ROOT=${{ github.workspace }}/pdk" >> $GITHUB_ENV
+          echo "PDK=$PDK_NAME" >> $GITHUB_ENV
 
-          # 1. Define clean workspace target directory variables
-          export TARGET_PDK_DIR="${{ github.workspace }}/pdk"
-          export TEMP_CLONE_DIR="${{ github.workspace }}/pdk_tmp"
-          
-          rm -rf "$TARGET_PDK_DIR" "$TEMP_CLONE_DIR"
-          mkdir -p "$TARGET_PDK_DIR"
-          
-          echo "📥 Performing native source clone..."
-          # 2. Clone the full repository structure to a temporary folder
-          git clone --branch dev --depth 1 --recurse-submodules https://github.com/IHP-GmbH/IHP-Open-PDK.git "$TEMP_CLONE_DIR"
-          
-          echo "📁 Moving internal process folder to eliminate double nesting..."
-          # 3. Move the internal process folder directly to where LibreLane expects it
-          # This extracts 'ihp-pdk_repo/ihp-sg13g2' straight to 'pdk/ihp-sg13g2'
-          mv "$TEMP_CLONE_DIR/ihp-sg13g2" "$TARGET_PDK_DIR/"
-          
-          # 4. Clean up the empty temporary download directory
-          rm -rf "$TEMP_CLONE_DIR"
-          
-          # 5. Export environment tracking configurations
-          echo "PDK_ROOT=$TARGET_PDK_DIR" >> $GITHUB_ENV
-          echo "PDK=ihp-sg13g2" >> $GITHUB_ENV
+      - name: Configure Gradle retries
+        run: |
+          mkdir -p ~/.gradle
+          cat > ~/.gradle/gradle.properties <<'EOF'
+          org.gradle.internal.repository.max.retries=10
+          org.gradle.internal.repository.initial.backoff=2000
+          EOF
 
       - name: Install OSS CAD Suite
         uses: YosysHQ/setup-oss-cad-suite@v4
         with:
+          version: '2025-12-03'
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # Native download step: extracts the 'runs/' directory tree perfectly intact
-      - name: Download GDS Netlist Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          # Explicitly use the global workspace variable to anchor the directory path
-          path: ${{ github.workspace }}/gds_drop/
-          merge-multiple: true # Prevents v4 from creating an extra nested sub-folder
+          python-override: true
 
       - name: Setup Java Runtime Environment
         uses: actions/setup-java@v5
@@ -152,6 +221,11 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Ensure Workcraft Build Directory
+        run: mkdir -p /home/runner/workcraft-src
+
+      # Restore BEFORE building; path is outside the workspace so
+      # `clean: true` on checkout can't delete it.
       - name: Cache Workcraft Build Artifacts
         id: cache-workcraft
         uses: actions/cache@v4
@@ -159,166 +233,640 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-            ${{ github.workspace }}/workspace_workcraft
-          # The cache key is bound to the latest commit hash of Workcraft master branch
-          key: workcraft-build-${{ github.sha }}
+            /home/runner/workcraft-src
+          key: workcraft-build-${{ env.WORKCRAFT_REF }}
           restore-keys: |
-            workcraft-build-
+            workcraft-build-${{ env.WORKCRAFT_REF }}-
 
       - name: Compile Workcraft From Source
-        working-directory: ${{ github.workspace }}
+        working-directory: /home/runner/workcraft-src
         shell: bash
         run: |
           set -euo pipefail
-
-          # Only clone if the directory doesn't exist yet (handles initial bootstrap)
-          if [ ! -d "workspace_workcraft" ]; then
-              echo "🔨 Cloning Workcraft..."
-              git clone --depth 1 https://github.com/workcraft/workcraft.git workspace_workcraft
-              cd workspace_workcraft
-              echo "📦 Initialising Workcraft submodules..."
-              git submodule update --init --remote
+          if [ ! -d "workcraft" ]; then
+            echo "🔨 Cloning Workcraft at $WORKCRAFT_REF..."
+            git clone --depth 1 https://github.com/workcraft/workcraft.git workcraft
+            cd workcraft
+            git fetch --depth 1 origin "$WORKCRAFT_REF"
+            git checkout "$WORKCRAFT_REF"
+            git submodule update --init --recursive
           else
-              cd workspace_workcraft
-              echo "✨ Cache directory found. Proceeding with incremental compilation check..."
+            cd workcraft
+            echo "✨ Cache hit. Verifying pinned ref..."
+            CURRENT=$(git rev-parse HEAD)
+            if [ "$CURRENT" != "$WORKCRAFT_REF" ]; then
+              echo "⚠️ Cache mismatch — re-cloning"
+              cd .. && rm -rf workcraft
+              git clone --depth 1 https://github.com/workcraft/workcraft.git workcraft
+              cd workcraft
+              git fetch --depth 1 origin "$WORKCRAFT_REF"
+              git checkout "$WORKCRAFT_REF"
+              git submodule update --init --recursive
+            fi
           fi
+          ./gradlew assemble copyLibs \
+            --no-daemon --stacktrace --info \
+            --max-workers=2 --console=plain \
+            -Dorg.gradle.internal.http.connectionTimeout=120000 \
+            -Dorg.gradle.internal.http.socketTimeout=120000 \
+            2>&1 | tee "$GITHUB_WORKSPACE/workcraft_build.log"
 
-          export JAVA_HOME=$(dirname $(dirname $(readlink -f $(command -v java))))
-          echo "Using JAVA_HOME: ${JAVA_HOME}"
-          echo "🔨 Building Workcraft..."
-          ./gradlew assemble copyLibs
+      - name: Dump build log tail on failure
+        if: failure()
+        run: |
+          tail -n 300 "$GITHUB_WORKSPACE/workcraft_build.log" || true
 
       - name: Restore Workcraft Backend Tool Links
-        working-directory: ${{ github.workspace }}/workspace_workcraft
-        shell: bash
+        working-directory: /home/runner/workcraft-src/workcraft
         run: |
           set -euo pipefail
-          echo "🔗 Mapping platform-specific backend tools (MPSat/Petrify)..."
-          # Remove old broken links if they exist in the cache and establish a clean link
           rm -f tools
           ln -s dist/template/linux/tools tools
 
-      # =========================================================================
-      # This runs safely inside the local runner directory context without breaking
-      # global paths, making the library 100% parseable by Yosys.
-      # =========================================================================
-      - name: Extract and Clean IHP SG13G2 Standard Cell Library
-        working-directory: ${{ github.workspace }}/workspace_workcraft
-        if: false
+      - name: Install Workcraft Settings (formal/project.xml)
+        env:
+          PDK_NAME: ${{ steps.pdk.outputs.PDK_NAME }}
+          PDK_ROOT: ${{ github.workspace }}/pdk
         run: |
-          # 1. Copy the un-scrubbed host PDK asset to the current repository directory root
-          cp /home/runner/pdk/ihp-sg13g2/libs.ref/sg13g2_stdcell/verilog/sg13g2_stdcell.v ./sg13g2_stdcell_clean.v
-     
-          # 2. Strip structural specify timing blocks that contain the ifnone errors
-          sed -i '/specify/,/endspecify/d' ./sg13g2_stdcell_clean.v
-     
-          # 3. Strip sequential user-defined primitive tables that break token parsing
-          sed -i '/primitive/,/endprimitive/d' ./sg13g2_stdcell_clean.v
+          set -euo pipefail
+          mkdir -p ~/.config/workcraft
+          # Expand the placeholders at install time — Workcraft's
+          # settings parser does not read shell environment variables itself.
+          sed -e "s|\${PDK_ROOT}|${PDK_ROOT}|g" \
+            -e "s|\${PDK_NAME}|${PDK_NAME}|g" \
+            -e "s|\${CELL_PREFIX}|${PDK_NAME#ihp-}|g" \
+            formal/project.xml > ~/.config/workcraft/workcraft-settings.xml
+          echo "Installed settings:"
+          cat ~/.config/workcraft/workcraft-settings.xml
 
-          # 4. Strip out 'reg' declarations which break the structural gate-level parser
-          sed -i '/^[[:space:]]*reg[[:space:]]/d' ./sg13g2_stdcell_clean.v
+      - name: Extract and Clean Standard Cell Library
+        working-directory: ${{ github.workspace }}
+        env:
+          MACROS_DIR: ${{ github.workspace }}/macros
+          PDK_SHA: ${{ steps.pdk.outputs.PDK_SHA }}
+          PDK_NAME: ${{ steps.pdk.outputs.PDK_NAME }}
+        run: |
+          set -euo pipefail
+          CELL_PREFIX="${PDK_NAME#ihp-}"     # sg13cmos5l
+          SRC="$PDK_ROOT/${PDK_NAME}/libs.ref/${CELL_PREFIX}_stdcell/verilog/${CELL_PREFIX}_stdcell.v"
+          DST="./stdcell_clean.v"
+          cp "$SRC" "$DST" || {
+            echo "::error::stdcell Verilog not found at: $SRC"
+            echo "PDK_ROOT=$PDK_ROOT  PDK_NAME=$PDK_NAME"
+            echo "=== libs.ref tree (verilog files) ==="
+            find "$PDK_ROOT/${PDK_NAME}/libs.ref" -name '*.v' 2>/dev/null | head -n 40
+            exit 1
+          }
 
-          # 5. FIX: Wipe out all simulation initial blocks, delays, and assign statements 
-          sed -i '/^[[:space:]]*initial\>/,/^[[:space:]]*end\>/d' ./sg13g2_stdcell_clean.v
-          sed -i '/^[[:space:]]*initial[[:space:]]/d' ./sg13g2_stdcell_clean.v
-          sed -i '/^[[:space:]]*assign[[:space:]]/d' ./sg13g2_stdcell_clean.v
-          sed -i 's/#[0-9]\+//g' ./sg13g2_stdcell_clean.v
+          # 0. Sanity-check the SOURCE before any mutation: a truncated or
+          #    symlink-broken copy explains "collapsed to 0" better than cleaning.
+          echo "=== Source file sanity ==="
+          ls -laL "$SRC"
+          echo "src bytes: $(wc -c < "$SRC")"
+          echo "stage0 raw: $(grep -c 'module' "$DST" || true) modules, $(wc -l < "$DST") lines"
 
+          # 0b. Locate ihp_* definitions ANYWHERE in libs.ref, as module OR primitive (UDP
+          grep -rhoE '^primitive[[:space:]]+[A-Za-z0-9_]+' "$PDK_ROOT/${PDK_NAME}/libs.ref" 2>/dev/null | sort -u || true
+
+          DFF_FILES=$(grep -rlE "^[[:space:]]*(module|macromodule|primitive)[[:space:]]+(ihp_|${CELL_PREFIX}_)_" \
+            "$PDK_ROOT/${PDK_NAME}/libs.ref" 2>/dev/null || true)
+          if [ -n "$DFF_FILES" ]; then
+            echo "=== ihp_* definitions found in: ==="
+            echo "$DFF_FILES"
+            cat $DFF_FILES > ./cell_wrappers_raw.v
+          else
+            echo "::warning::No ihp_* definitions in libs.ref at PDK SHA $PDK_SHA — searching entire PDK:"
+            grep -rn 'ihp_dff_r' --include='*.v' "$PDK_ROOT" | head -n 20 || true
+          fi
+
+          # --- UDP tables (MUST precede the port assertion) ---
+          if [ -f ./cell_wrappers_raw.v ] && grep -qE '^[[:space:]]*primitive' ./cell_wrappers_raw.v; then
+            echo "--- UDP tables in ihp_* DFF file ---"
+            awk '/^[[:space:]]*primitive[[:space:]]/,/^[[:space:]]*endprimitive/' ./cell_wrappers_raw.v
+          fi
+
+          # 1. Strip specify blocks
+          sed -i '/^[[:space:]]*specify/,/^[[:space:]]*endspecify/d' "$DST"
+          echo "stage1 no-specify: $(grep -c 'module' "$DST" || true) modules, $(wc -l < "$DST") lines"
+
+          # 2. GLOBAL drive-strength pair removal — context-independent.
+          sed -i -E 's/\([[:space:]]*(strong[01]|weak[01]|pull[01]|highz[01])([[:space:]]*,[[:space:]]*(strong[01]|weak[01]|pull[01]|highz[01]))?[[:space:]]*\)[[:space:]]*//g' "$DST"
+          echo "stage2 no-strength: $(grep -c 'module' "$DST" || true) modules, $(wc -l < "$DST") lines"
+
+          # 3. Join anonymous instances whose open-paren sits on the next line.
+          perl -0777 -pe '
+            s{(\bmodule\b.*?\bendmodule\b)}{
+              my @parts = split(/(\btable\b.*?\bendtable\b)/s, $1);
+              for (my $i = 0; $i < @parts; $i += 2) {
+                $parts[$i] =~ s/\b([A-Za-z_][A-Za-z0-9_]*)\b[ \t]*\n[ \t]*\((?!\*)/$1 (/g;
+              }
+              join("", @parts);
+            }gsex;
+          ' -i "$DST"
+          echo "stage3 perl-join: $(grep -c 'module' "$DST" || true) modules, $(wc -l < "$DST") lines"
+
+          # 4. Name anonymous gate/module instances, tolerating optional delay
+          awk '
+            BEGIN {
+              skip = "^(module|macromodule|primitive|function|task|always|always_comb|always_ff|initial|if|else|for|while|case|casex|casez|repeat|forever|begin|end|wait|table|assign|assert|assume|cover|restrict|specify|define|include|ifdef|ifndef|else|endif|timescale|default)$"
+            }
+            {
+              line = $0
+              gsub(/^[[:space:]]+/, "", line)
+              split(line, a, /[^A-Za-z0-9_$]/)
+              head = a[1]
+              if (head != "" && head !~ skip && line ~ /^\(/) {
+                n++
+                sub(/\(/, " yinst_" n " (")
+                print
+                next
+              }
+              if (head != "" && head !~ skip && head !~ /^(input|output|inout|wire|reg|tri[01]?|wand|wor|supply[01]|parameter|localparam|integer|real|genvar|event|specify|endmodule|endprimitive|endfunction|endtask|endtable|end|else)$/) {
+                if (line ~ /^[A-Za-z_][A-Za-z0-9_$]*[[:space:]]*\(/) {
+                  n++
+                  sub(/\(/, " yinst_" n " (")
+                  print
+                  next
+                }
+              }
+              print
+            }
+          ' "$DST" > "$DST.tmp" && mv "$DST.tmp" "$DST"
+          echo "stage4 awk-name: $(grep -c 'module' "$DST" || true) modules, $(wc -l < "$DST") lines"
+
+          # 4'. UDP handling: sg13g2_udp.v holds ihp_* sequential/combinational
+          #     UDPs, which Yosys cannot read. Generate behavioral module
+          #     wrappers for ALL of them, port order asserted per header.
+          DFF_WRAPPERS="./cell_wrappers.v"
+          rm -f "$DFF_WRAPPERS" ./cell_wrappers_raw.v
+
+          DFF_FILES=$(grep -rlE '^[[:space:]]*(module|macromodule|primitive)[[:space:]]+ihp_' \
+            "$PDK_ROOT/${PDK_NAME}/libs.ref" 2>/dev/null || true)
+          if [ -n "$DFF_FILES" ]; then
+            echo "=== ihp_* definitions found in: ==="
+            echo "$DFF_FILES"
+            cat $DFF_FILES > ./cell_wrappers_raw.v
+          fi
+
+          if [ -f ./cell_wrappers_raw.v ]; then
+            for c in ihp_latch ihp_latch_r ihp_latch_s ihp_latch_sr_0 ihp_latch_sr_1 \
+                     ihp_dff ihp_dff_r ihp_dff_s ihp_dff_sr_0 ihp_dff_sr_1 \
+                     ihp_dff_err ihp_dff_r_err ihp_dff_s_err ihp_dff_sr_err \
+                     ihp_mux2 ihp_mux4 ihp_mux8; do
+              PORTS=$(awk -v cell="$c" '
+                $0 ~ "^[[:space:]]*primitive[[:space:]]+" cell "[[:space:]]*\\(" { inprim = 1 }
+                inprim { buf = buf " " $0 }
+                inprim && /;/ { print buf; exit }
+              ' ./cell_wrappers_raw.v \
+                | sed -E 's/.*primitive[[:space:]]+[A-Za-z0-9_$]+[[:space:]]*\(//; s/\);.*//' \
+                | tr -s '[:space:]' ' ' | sed -E 's/^ //; s/ $//')
+              echo "primitive $c ports: $PORTS"
+              case "$c:$PORTS" in
+                "ihp_latch:q, v, clk, d")                    ;;
+                "ihp_latch_r:q, v, clk, d, r")               ;;
+                "ihp_latch_s:q, v, clk, d, s")               ;;
+                "ihp_latch_sr_0:q, v, clk, d, s, r")         ;;
+                "ihp_latch_sr_1:q, v, clk, d, s, r")         ;;
+                "ihp_dff:q, v, clk, d, xcr")                 ;;
+                "ihp_dff_r:q, v, clk, d, r, xcr")            ;;
+                "ihp_dff_s:q, v, clk, d, s, xcr")            ;;
+                "ihp_dff_sr_0:q, v, clk, d, s, r, xcr")      ;;
+                "ihp_dff_sr_1:q, v, clk, d, s, r, xcr")      ;;
+                "ihp_dff_err:q, clk, d")                     ;;
+                "ihp_dff_r_err:q, clk, d, r")                ;;
+                "ihp_dff_s_err:q, clk, d, s")                ;;
+                "ihp_dff_sr_err:q, clk, d, s, r")            ;;
+                "ihp_mux2:z, a, b, s")                       ;;
+                "ihp_mux4:z, a, b , c, d, s0, s1")           ;;
+                "ihp_mux8:z, a, b , c, d, e, f, g, h, s0, s1, s2") ;;
+                *)
+                  echo "::error::Port order/behavior of '$c' does not match the wrapper table (got: '$PORTS'). Update the wrappers to match the dumped UDP table in the step log above."
+                  exit 1
+                  ;;
+              esac
+            done
+
+            # Write behavioral wrappers via printf (no heredocs — CRLF/trailing-
+            # whitespace-proof inside YAML run blocks).
+            {
+              printf '%s\n' \
+                'module ihp_latch (Q, V, CLK, D);' \
+                '  output Q;' \
+                '  input V, CLK, D;' \
+                '  reg q_int;' \
+                '  always @* if (CLK === 1'"'"'b1) q_int = D;' \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_latch_r (Q, V, CLK, D, R);' \
+                '  output Q;' \
+                '  input V, CLK, D, R;' \
+                '  reg q_int;' \
+                '  always @* begin' \
+                "    if (R === 1'b1) q_int = 1'b0;" \
+                "    else if (CLK === 1'b1) q_int = D;" \
+                '  end' \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_latch_s (Q, V, CLK, D, S);' \
+                '  output Q;' \
+                '  input V, CLK, D, S;' \
+                '  reg q_int;' \
+                '  always @* begin' \
+                "    if (S === 1'b1) q_int = 1'b1;" \
+                "    else if (CLK === 1'b1) q_int = D;" \
+                '  end' \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_latch_sr_0 (Q, V, CLK, D, S, R);' \
+                '  output Q;' \
+                '  input V, CLK, D, S, R;' \
+                '  reg q_int;' \
+                '  always @* begin' \
+                "    if (R === 1'b1) q_int = 1'b0;" \
+                "    else if (S === 1'b1) q_int = 1'b1;" \
+                "    else if (CLK === 1'b1) q_int = D;" \
+                '  end' \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_latch_sr_1 (Q, V, CLK, D, S, R);' \
+                '  output Q;' \
+                '  input V, CLK, D, S, R;' \
+                '  reg q_int;' \
+                '  always @* begin' \
+                "    if (R === 1'b1) q_int = 1'b0;" \
+                "    else if (S === 1'b1) q_int = 1'b1;" \
+                "    else if (CLK === 1'b1) q_int = D;" \
+                '  end' \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff (Q, V, CLK, D, XCR);' \
+                '  output Q;' \
+                '  input V, CLK, D, XCR;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK)' \
+                "    if (V === 1'b1) q_int <= D;" \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff_r (Q, V, CLK, D, R, XCR);' \
+                '  output Q;' \
+                '  input V, CLK, D, R, XCR;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK or negedge R)' \
+                "    if (!R) q_int <= 1'b0;" \
+                "    else if (V === 1'b1) q_int <= D;" \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff_s (Q, V, CLK, D, S, XCR);' \
+                '  output Q;' \
+                '  input V, CLK, D, S, XCR;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK or negedge S)' \
+                "    if (!S) q_int <= 1'b1;" \
+                "    else if (V === 1'b1) q_int <= D;" \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff_sr_0 (Q, V, CLK, D, S, R, XCR);' \
+                '  output Q;' \
+                '  input V, CLK, D, S, R, XCR;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK or negedge R or negedge S)' \
+                "    if (!R) q_int <= 1'b0;" \
+                "    else if (!S) q_int <= 1'b1;" \
+                "    else if (V === 1'b1) q_int <= D;" \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff_sr_1 (Q, V, CLK, D, S, R, XCR);' \
+                '  output Q;' \
+                '  input V, CLK, D, S, R, XCR;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK or negedge S or negedge R)' \
+                "    if (!S) q_int <= 1'b1;" \
+                "    else if (!R) q_int <= 1'b0;" \
+                "    else if (V === 1'b1) q_int <= D;" \
+                "  assign Q = (V === 1'b1) ? q_int : 1'bx;" \
+                'endmodule'
+              printf '%s\n' \
+                '// Approximation: the _err UDPs model X-injection on clock' \
+                '// transitions to X; formal verification does not consume them' \
+                '// as timing models.' \
+                'module ihp_dff_err (Q, CLK, D);' \
+                '  output Q;' \
+                '  input CLK, D;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK) q_int <= D;' \
+                '  assign Q = q_int;' \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff_r_err (Q, CLK, D, R);' \
+                '  output Q;' \
+                '  input CLK, D, R;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK or negedge R)' \
+                "    if (!R) q_int <= 1'b0;" \
+                '    else q_int <= D;' \
+                '  assign Q = q_int;' \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff_s_err (Q, CLK, D, S);' \
+                '  output Q;' \
+                '  input CLK, D, S;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK or negedge S)' \
+                "    if (!S) q_int <= 1'b1;" \
+                '    else q_int <= D;' \
+                '  assign Q = q_int;' \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_dff_sr_err (Q, CLK, D, S, R);' \
+                '  output Q;' \
+                '  input CLK, D, S, R;' \
+                '  reg q_int;' \
+                '  always @(posedge CLK or negedge R or negedge S)' \
+                "    if (!R) q_int <= 1'b0;" \
+                "    else if (!S) q_int <= 1'b1;" \
+                '    else q_int <= D;' \
+                '  assign Q = q_int;' \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_mux2 (Z, A, B, S);' \
+                '  output Z;' \
+                '  input A, B, S;' \
+                '  assign Z = S ? B : A;' \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_mux4 (Z, A, B, C, D, S0, S1);' \
+                '  output Z;' \
+                '  input A, B, C, D, S0, S1;' \
+                '  assign Z = S1 ? (S0 ? D : C) : (S0 ? B : A);' \
+                'endmodule'
+              printf '%s\n' \
+                'module ihp_mux8 (Z, A, B, C, D, E, F, G, H, S0, S1, S2);' \
+                '  output Z;' \
+                '  input A, B, C, D, E, F, G, H, S0, S1, S2;' \
+                '  assign Z = S2 ? (S1 ? (S0 ? H : G) : (S0 ? F : E))' \
+                '               : (S1 ? (S0 ? D : C) : (S0 ? B : A));' \
+                'endmodule'
+            } > "$DFF_WRAPPERS"
+
+            # Self-parse the WRAPPERS (modules only — the raw UDP file is never
+            # read by Yosys anywhere in this flow).
+            if ! yosys -p "read_verilog -formal $DFF_WRAPPERS" > yosys_dff_selfcheck.log 2>&1; then
+              echo "::error::Generated DFF wrappers do not parse cleanly:"
+              tail -n 40 yosys_dff_selfcheck.log || true
+              exit 1
+            fi
+            echo "✅ DFF wrappers generated and self-parse clean."
+          fi
+
+          # 4''. Missing-model resolution: append definitions for ihp_*/sg13g2_*
+          #      cells referenced in DST but not defined there (e.g. ihp_latch
+          #      for sg13g2_dlhq_1). Deduped by file — each file appended once.
+          MISSING_FILES=$(for m in $(grep -hoE "(ihp|${CELL_PREFIX})_[a-z0-9_]+" "$DST" | sort -u || true); do
+            grep -qE "^[[:space:]]*module[[:space:]]+${m}\b" "$DST" || \
+              grep -rlE "^[[:space:]]*module[[:space:]]+${m}\b" "$PDK_ROOT/${PDK_NAME}/libs.ref" 2>/dev/null || true
+          done | sort -u)
+          for f in $MISSING_FILES; do
+            sed '/^[[:space:]]*specify/,/^[[:space:]]*endspecify/d' "$f" >> "$DST"
+            echo "Appended definitions from $f"
+          done
+
+          # 4b. DIAGNOSTIC B: targeted survival probe.
+          echo "=== Targeted survival probe (must match SRC count at every stage) ==="
+          for probe in ihp_dff_r ihp_dff_sr ihp_dff_rs; do
+            SRC_C=$(grep -cE "^module[[:space:]]+${probe}\b" "$SRC" || true)
+            DST_C=$(grep -cE "^module[[:space:]]+${probe}\b" "$DST" || true)
+            echo "probe ${probe}: src=${SRC_C} clean=${DST_C}"
+            if [ "${SRC_C}" -gt 0 ] && [ "${DST_C}" -eq 0 ]; then
+              echo "::error::Cleaning stages dropped module '${probe}' (present in SRC, absent in DST)."
+              grep -n "${probe}" "$DST" | head -n 10 || true
+              exit 1
+            fi
+          done
+
+          # 4c. DIAGNOSTIC C: Yosys self-parse of the FULL lib — read the DFF
+          #     file first, then the stdcell lib, so ihp_dff_* references resolve.
+          echo "=== Yosys lib self-parse pre-flight (with ihp_* definitions) ==="
+          YS_SCRIPT=""
+          [ -f ./cell_wrappers.v ] && YS_SCRIPT="read_verilog -formal ./cell_wrappers.v; "
+          YS_SCRIPT+="read_verilog -formal $DST; hierarchy -check"
+          if ! yosys -p "$YS_SCRIPT" > yosys_lib_selfcheck.log 2>&1; then
+            echo "::error::Cleaned stdcell lib does not parse cleanly (see log):"
+            tail -n 40 yosys_lib_selfcheck.log || true
+            exit 1
+          fi
+          grep -E "not part of the design|is not part" yosys_lib_selfcheck.log && {
+            echo "::error::Lib-internal undefined cell detected (grep above for the name)."
+            exit 1
+          } || true
+          echo "✅ Lib self-parse clean."
+
+          # 5. PRE-FLIGHT: dump UDP headers if any exist (no-op in sg13g2_stdcell.v;
+          #    NOT guaranteed no-op for the ihp_* DFF file).
+          echo "=== UDP port orders (models below MUST match) ==="
+          if grep -qE '^[[:space:]]*primitive' "$SRC"; then
+            awk '/^[[:space:]]*primitive[[:space:]]/,/^[[:space:]]*endprimitive/' "$SRC" | head -n 60 || true
+          else
+            echo "::notice::No primitive declarations found in $SRC at PDK SHA $PDK_SHA — UDP pre-flight is a no-op for this SHA."
+          fi
+
+          # 6. Cross-check: every cell instantiated in the netlists must exist
+          #    as a MODULE in the cleaned lib (stdcell + ihp_* DFF files).
+          NETLIST_FILE=$(find "${{ github.workspace }}/gds_drop" -type f -name "*_final.v" -print -quit || true)
+          SEARCH_FILES=()
+          [ -n "$NETLIST_FILE" ] && SEARCH_FILES+=("$NETLIST_FILE")
+          if [ -d "$MACROS_DIR/nl" ]; then
+            shopt -s nullglob
+            SEARCH_FILES+=("$MACROS_DIR"/nl/*.v)
+            shopt -u nullglob
+          fi
+
+          if [ ${#SEARCH_FILES[@]} -eq 0 ]; then
+            echo "::warning::No netlists found — cell cross-check skipped."
+          else
+            CELLS=$(grep -hoE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_$]*[[:space:]]+[A-Za-z_][A-Za-z0-9_$]*[[:space:]]*(#[[:space:]]*\([^)]*\)[[:space:]]*)?\(' \
+              "${SEARCH_FILES[@]}" 2>/dev/null | awk '{print \$1}' | sort -u || true)
+
+            MISSING=0
+            for c in $CELLS; do
+                if ! grep -qE "^module[[:space:]]+${c}\b" "$DST" \
+                  && { [ ! -f ./cell_wrappers.v ] || ! grep -qE "^module[[:space:]]+${c}\b" ./cell_wrappers.v; }; then
+                echo "::error::Cell '$c' instantiated but not a module in the cleaned libs. Instantiated in:"
+                grep -rlE "\b${c}\b[[:space:]]*[(:]" "${SEARCH_FILES[@]}" 2>/dev/null || true
+                MISSING=1
+              fi
+            done
+            [ "$MISSING" -eq 0 ] || exit 1
+            echo "Cell cross-check passed: all instantiated cells resolve to modules in the cleaned libs."
+          fi
+
+          # 7. Module count gate
+          MODULES=$(grep -cE '\bmodule\b' "$DST" || true)
+          echo "Clean modules: $MODULES"
+          if [ "$MODULES" -lt 50 ]; then
+            echo "::error::Stdcell lib collapsed to $MODULES modules after cleaning."
+            exit 1
+          fi
 
       - name: Run Workcraft Verification
         id: workcraft
-        working-directory: ${{ github.workspace }}/workspace_workcraft
+        working-directory: /home/runner/workcraft-src/workcraft
         shell: bash
+        env:
+          PDK_NAME: ${{ steps.pdk.outputs.PDK_NAME }}
+          NETLIST_FILE: ${{ github.workspace }}/gds_drop   # resolved later in-script
         run: |
           set -euo pipefail
 
-          # Target your absolute workspace path to eliminate directory guessing
+          # Family-aware cell prefix
+          case "$PDK_NAME" in
+            ihp-*)     CELL_PREFIX="${PDK_NAME#ihp-}" ;;   # sg13g2 / sg13cmos5l
+            gf180mcuD) CELL_PREFIX="gf180mcu" ;;            # not used by the greps below
+          esac
+
           TARGET_DIR="${{ github.workspace }}/gds_drop"
           MACROS_DIR="${{ github.workspace }}/macros"
           TEST_DIR="${{ github.workspace }}/test"
+          REPO="${{ github.workspace }}"
+          COMBINED_FILE="$GITHUB_WORKSPACE/test/combined_netlist.v"
 
-          # 1. Initialize as an empty string
+          # Every known family except the current one is stale.
+          # Match only path-like / library-bearing occurrences so legitimate
+          # multi-PDK constructs (case-branch arms, "pdk::<family>" override
+          # keys, comments) don't false-positive.
+          for other in ihp-sg13g2 ihp-sg13cmos5l gf180mcuD; do
+            [ "$other" = "$PDK_NAME" ] && continue
+            if grep -rnE "${other}(/|_stdcell|libs\.ref|libs\.tech)" \
+                 "$REPO/formal/" "$REPO/test/" "$REPO/Makefile" "$REPO/src/"; then
+              echo "::error::stale '$other' path/library references — project PDK is $PDK_NAME."
+              exit 1
+            fi
+          done
+
+          # Current family must be present where it matters
+          grep -rn "$PDK_NAME\|$CELL_PREFIX" "$REPO/formal/" "$REPO/Makefile" \
+            || { echo "::error::No $PDK_NAME/$CELL_PREFIX reference in formal/ or Makefile."; exit 1; }
+
           MACRO_FILES=""
-
-          # 2. Check if any .v files exist in the directory
           if [ -d "$MACROS_DIR/nl" ] && ls "$MACROS_DIR"/nl/*.v &>/dev/null; then
               MACRO_FILES="$MACROS_DIR/nl/*.v"
           fi
           echo "🎯 Found macros: $MACRO_FILES"
 
-          echo "📦 Merging IHP SG13G2 technology library with gate netlist..."
-          # Paths to the files
-          LIB_FILE="./sg13g2_stdcell_clean.v"
-          # 2. Use $GITHUB_WORKSPACE to target your repository's test directory exactly
-          # 2. Use find to grab the netlist from your already downloaded gds_drop folder
           echo "🔎 Locating the netlist file inside downloaded artifacts..."
-          # Using -print -quit makes find stop natively on the first hit, preventing a broken pipe!
-          # 1. Dynamically find the real post-route gate-level Verilog file from the active run directory
-          NETLIST_FILE=$(find "${TARGET_DIR}" -type f -name "*.v" -print -quit)
-
+          NETLIST_FILE=$(find "${TARGET_DIR}" -type f -name "*.v" -printf '%s %p\n' | sort -rn | sed -n '1s/^[0-9]* //p' || true)
           if [ -z "$NETLIST_FILE" ]; then
-            echo "❌ ERROR: No gate netlist file found inside gds_drop/"
+            echo "::error::No Verilog netlist found in $TARGET_DIR (expected *_final.v)."
             exit 1
           fi
           echo "🎯 Found Target Netlist: $NETLIST_FILE"
+          export NETLIST_ABS="$COMBINED_FILE"   # sanitized, Yosys-flattened netlist
 
-          COMBINED_FILE="$GITHUB_WORKSPACE/test/combined_netlist.v"
-
-          # Concatenate the files so Workcraft has the gate definitions inline
-          if [ -n "$MACRO_FILES" ]; then
-              echo "" | cat "$NETLIST_FILE" - $MACRO_FILES > "$COMBINED_FILE"
-          else
-              cp "$NETLIST_FILE" "$COMBINED_FILE"
+          # Top-level netlist + cleaned stdcell lib ONLY — no sg13g2_dff_wrappers.v here.
+          READ_SCRIPT=""
+          [ -f "$GITHUB_WORKSPACE/cell_wrappers.v" ] && \
+            READ_SCRIPT="read_verilog -lib $GITHUB_WORKSPACE/cell_wrappers.v; "
+          READ_SCRIPT+="read_verilog -lib $GITHUB_WORKSPACE/stdcell_clean.v; "
+          READ_SCRIPT+="read_verilog -sv $NETLIST_FILE; "
+          if [ -d "$MACROS_DIR/nl" ] && ls "$MACROS_DIR"/nl/*.v &>/dev/null; then
+            for m in "$MACROS_DIR"/nl/*.v; do
+              READ_SCRIPT+=" read_verilog -sv $m;"
+            done
           fi
 
-          echo "🧼 Scrubbing illegal backslash identifier tokens for Workcraft compatibility..."
-          sed -i 's/\\//g' "$COMBINED_FILE"
+          yosys -p "${READ_SCRIPT} hierarchy -check; flatten; opt_clean; \
+            splitnets -ports -format plain; \
+            autoname; \
+            write_verilog -noattr -noexpr -nohex $COMBINED_FILE"
 
-          # 5. Replace forward slashes (/) with safe underscores (_) for <PETRIFY_NAME> token compatibility
-          echo "🧼 Substituting hierarchical forward slashes with safe underscores..."
-          sed -i 's/\//_/g' "$COMBINED_FILE"
+          # After yosys produces the combined file, strip any residual strength specs
+          sed -i -E 's/\b(wire|tri[01]|tri|wand|wor|wiredor|wiredand|trireg|supply[01]|input|output|inout|reg)([[:space:]]*)\([^)]*\)/\1\2/g' "$COMBINED_FILE"
 
-          # 6. Target ONLY array bit-select indexes attached to signal words (e.g., bus[0] -> bus_0_)
-          # This completely preserves structural declarations like [7:0] untouched!
-          echo "🧬 Safely renaming scalar bit-selects..."
-          sed -i -E 's/([a-zA-Z0-9_]+)\[([0-9]+)\]/\1_\2_/g' "$COMBINED_FILE"
+          # Sanitize escaped identifiers: \a/b[0] → a_b_0  (legal plain identifier)
+          perl -pe '
+            s/\\([^\s]+)\s/ do { my $n = $1; $n =~ s{[\/\.\[\]\$\\]}{_}g; "$n " } /ge;
+          ' "$COMBINED_FILE" > "$COMBINED_FILE.san" && mv "$COMBINED_FILE.san" "$COMBINED_FILE"
+
+          # Hard gate: no backslashes may survive
+          if grep -c '\\' "$COMBINED_FILE" | grep -qv '^0$'; then
+            echo "::error::Escaped identifiers survived sanitization:"
+            grep -n '\\' "$COMBINED_FILE" | head -n 10 || true
+            exit 1
+          fi
+
+          echo "=== Modules in combined netlist ==="
+          grep -nE '^module' "$COMBINED_FILE" | head -n 30 || true
+          echo "=== total: $(grep -cE '^module' "$COMBINED_FILE" || true) ==="
+
+          # ── Debug: probe combined netlist for known Workcraft parser rejects ──
+          echo "=== Workcraft import probe: known problem constructs ==="
+          grep -nE '^[[:space:]]*assign' "$COMBINED_FILE" | head -n 20 || true
+          grep -nE "[0-9]+'[bhd][0-9a-fxz_]+" "$COMBINED_FILE" | head -n 20 || true
+          grep -nE '\\[^[:space:]]+[[:space:]]*;' "$COMBINED_FILE" | head -n 20 || true
+          grep -nE '\b(always|initial|function|specify|parameter|defparam)\b' "$COMBINED_FILE" | head -n 20 || true
+          awk '/^module/,/^\);/' "$COMBINED_FILE" | grep -n '\\' || true
+          echo "=== end probe ==="
 
           echo "🔎 Hunting for the actual launcher file..."
-    
           LAUNCHER_PATH=""
-    
-          # Read find results directly into a loop to prevent pipeline crashes
           while IFS= read -r file; do
-            # Skip the dist/template directory explicitly
             if [[ "$file" != *"dist/template"* ]]; then
               LAUNCHER_PATH="$file"
               break
             fi
           done < <(find . -maxdepth 4 -type f -name "workcraft" -perm /a+x 2>/dev/null)
-    
-          if [ -z "$LAUNCHER_PATH" ]; then
-            echo "⚠️ No generated standalone script found. Falling back to the core template wrapper."
-            LAUNCHER_PATH="./dist/template/linux/workcraft"
-          fi
-    
-          echo "🚀 Using launcher path: $LAUNCHER_PATH"
-          chmod +x "$LAUNCHER_PATH"
-    
-          # =========================================================================
-          # 🚀 THE DIRECT HEADLESS JVM LAUNCH
-          # We enter the standalone compiled distribution folder. We construct a 
-          # standard Java Classpath targeting the core workcraft.jar and EVERY single 
-          # plugin .jar inside the plugins/ subdirectory, then call org.workcraft.Console.
-          # =========================================================================
-          #cd dist/template/linux
-          
-          echo "🏗️ Mapping full JVM Classpath across all project modules..."
-          # Creates a unified classpath including the core launcher and all plugin jars
+
           CLASSPATH=$(find . -type f -name "*.jar" | tr '\n' ':')
 
-          ./gradlew :WorkcraftRunner:run --args="-nogui -config:$GITHUB_WORKSPACE/formal/project.xml -exec:$GITHUB_WORKSPACE/formal/project.js"
-    
+          export JAVA_HOME=$(dirname $(dirname $(readlink -f $(command -v java))))
+          echo "Using JAVA_HOME: ${JAVA_HOME}"
+
+          # Use the repo's own exec script instead of the inline open/verify.
+          EXEC_SCRIPT="${{ github.workspace }}/formal/project.js"
+          if [ ! -f "$EXEC_SCRIPT" ]; then
+            echo "::error::formal/project.js not found — it is now the required Workcraft exec script."
+            exit 1
+          fi
+
+          if [ -n "$LAUNCHER_PATH" ]; then
+            echo "🚀 Using launcher path: $LAUNCHER_PATH"
+            chmod +x "$LAUNCHER_PATH"
+            # -noconfig REMOVED: it skips workcraft-settings.xml entirely,
+            # which would silently drop the gateLibrary/MPSat/hazard settings.
+            "$LAUNCHER_PATH" -nogui -exec:"$EXEC_SCRIPT" -dir:"$GITHUB_WORKSPACE"
+          else
+            echo "⚠️ No generated launcher — invoking Console directly from jars"
+            java -cp "$CLASSPATH" org.workcraft.Console -nogui \
+              "-exec:$EXEC_SCRIPT" "-dir:$GITHUB_WORKSPACE"
+          fi
+
           echo "✅ Workcraft verification completed."
+
+      - name: Debug offending line
+        if: failure()
+        run: |
+          [ -f "$GITHUB_WORKSPACE/stdcell_clean.v" ] || { echo "::notice::stdcell_clean.v was never created — see the Extract step failure."; exit 0; }
+          # Dump a window around the first line Yosys flagged, if we can
+          # find it in the self-parse log; otherwise dump the first
+          # unnamed-instance-looking line.
+          LINE=$(grep -oE 'stdcell_clean\.v:[0-9]+' yosys_lib_selfcheck.log 2>/dev/null \
+                 | head -n 1 | cut -d: -f2 || true)
+          if [ -n "$LINE" ]; then
+            START=$(( LINE > 15 ? LINE - 15 : 1 ))
+            sed -n "${START},$(( LINE + 15 ))p" "$GITHUB_WORKSPACE/stdcell_clean.v"
+          else
+            grep -nE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_$]*[[:space:]]*\(' "$GITHUB_WORKSPACE/stdcell_clean.v" \
+              | grep -v ' yinst_' | grep -vE '\b(module|macromodule|primitive|function|task|always|initial|if|else|for|while|case|casex|casez|repeat|forever|begin|wait|table|assign)\b' \
+              | head -n 20 || true
+          fi
 
       - name: Set Summary Header
         if: always()

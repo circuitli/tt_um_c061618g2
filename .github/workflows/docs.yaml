@@ -8,7 +8,7 @@ on:
 # CONCURRENCY MANAGER (Cancels excessive outdated runs)
 # =========================================================================
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -18,10 +18,30 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v6
         with:
-          # 1. Pull down the structure completely
           submodules: recursive
-          # 2. Prevent stale build snapshots from sticking around
-          clean: true 
+          clean: true
+          
+      - name: Read pins
+        id: pins
+        run: |
+          PDK_SHA=$(tr -d '[:space:]' < pdk.sha)
+          PDK_NAME=$(tr -d '[:space:]' < pdk.name)
+          SHUTTLE=$(tr -d '[:space:]' < shuttle.name)
+          [[ "$PDK_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pdk.sha invalid"; exit 1; }
+          [[ "$PDK_NAME" =~ ^(ihp-sg13g2|ihp-sg13cmos5l|gf180mcuD)$ ]] || { echo "::error::pdk.name is not a supported PDK"; exit 1; }
+          [[ "$SHUTTLE" =~ ^tt[a-z0-9]+$ ]] || { echo "::error::shuttle.name invalid"; exit 1; }
+          # Shuttle/PDK consistency: pairs that must not be crossed
+          case "$PDK_NAME/$SHUTTLE" in
+            ihp-sg13g2/ttihp*)     ;;
+            ihp-sg13cmos5l/ttihp*) ;;
+            gf180mcuD/ttgf*)       ;;
+            *) echo "::error::PDK '$PDK_NAME' does not match shuttle '$SHUTTLE'"; exit 1 ;;
+          esac
+          echo "PDK_NAME=$PDK_NAME" >> "$GITHUB_OUTPUT"
+          echo "PDK_SHA=$PDK_SHA" >> "$GITHUB_OUTPUT"
+          echo "SHUTTLE=$SHUTTLE" >> "$GITHUB_OUTPUT"
 
       - name: Build docs
-        uses: TinyTapeout/tt-gds-action/docs@ttihp26b
+        uses: TinyTapeout/tt-gds-action/docs@ttihp27a
+        with:
+          pdk: ${{ steps.pins.outputs.PDK_NAME }}
