@@ -1,4 +1,4 @@
-![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
+![](../../workflows/gds/badge.svg) ![](../../workflows/verilator/badge.svg) ![](../../workflows/sby/badge.svg) ![](../../workflows/workcraft/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/fpga/badge.svg)
 
 ## 1. Overview
 This project implements a Memory Management Unit (MMU) for traditional 8-bit computer architectures. Fabricated on the 130nm Silicon-Germanium (SiGe) BiCMOS process node (IHP SG13G2), this chip translates logical processor addresses into dynamic memory page-select signals.
