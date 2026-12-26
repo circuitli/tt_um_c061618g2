@@ -4,3 +4,6 @@
 [submodule "deps/ttihp27a"]
 	path = deps/ttihp27a
 	url = https://github.com/circuitli/ttihp27a
+[submodule "deps/ihp-sg13cmps5l"]
+	path = deps/ihp-sg13cmps5l
+	url = https://github.com/circuitli/ihp-sg13cmos5l.git
