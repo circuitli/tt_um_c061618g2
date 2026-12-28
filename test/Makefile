@@ -9,7 +9,9 @@ SRC_DIR = $(PWD)/../src
 MACROS_DIR     := macros
 PROJECT_SOURCES = project.v
 SUBPROJECT_ROOT = $(abspath $(PWD)/../deps/c061618g2)
+SUBSUBPROJECT_ROOT = $(SUBPROJECT_ROOT)/deps/tt
 VERILOG_INCLUDE_DIRS += $(SUBPROJECT_ROOT)
+VERILOG_INCLUDE_DIRS += $(SUBSUBPROJECT_ROOT)
 
 # PDK family: ihp-sg13cmos5l -> cell prefix sg13cmos5l
 PDK ?= ihp-sg13cmos5l

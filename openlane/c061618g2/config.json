@@ -5,7 +5,8 @@
   ],
 
   "VERILOG_INCLUDE_DIRS": [
-    "dir::../../deps/c061618g2"
+    "dir::../../deps/c061618g2",
+    "dir::../../deps/c061618g2/deps/tt"
   ],
 
   "PNR_SDC_FILE": "dir::../../src/mmu_constraints.sdc",
