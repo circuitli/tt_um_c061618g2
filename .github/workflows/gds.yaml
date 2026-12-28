@@ -268,8 +268,6 @@ jobs:
     steps:
       - name: Run Tiny Tapeout Precheck
         uses: TinyTapeout/tt-gds-action/precheck@ttihp27a
-        with:
-          pdk: ${{ needs.gds.outputs.pdk_name }}
           
   gl_test:
     needs: gds
