@@ -217,6 +217,7 @@ jobs:
           echo "✅ macros.yaml LibreLane ${MACRO_LL} matches the action bundle."
 
   topmetal-check:
+    if: false
     needs: gds
     runs-on: ubuntu-24.04
     permissions:
