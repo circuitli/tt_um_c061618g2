@@ -1,1 +1,1 @@
-../deps/c061618g2/src/pdn_cfg.tcl
+../shuttle/src/pdn_cfg.tcl
