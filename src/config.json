@@ -117,11 +117,6 @@
       "u_c061618g2 VPWR VGND vdd vss"
     ],
 
-    "PDN_HWIDTH": 0.96,
-    "PDN_HSPACING": 0.96,
-    "PDN_HOFFSET": 3.78,
-    "PDN_HPITCH": 22.68,
-
     "LVS_FLATTEN_CELLS": [],
     "LVS_IGNORE_CELLS": [
       "sg13cmos5l_fill_1",
