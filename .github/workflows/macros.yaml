@@ -9,6 +9,8 @@ on:
       - 'pdk.sha'
       - 'Makefile'
       - 'src/*/**'
+      - 'src/*.tcl'
+      - 'src/*.sdc' 
       - 'openlane/*/*.*'
       - 'info.yaml'
       - '.github/workflows/macros.yaml'
