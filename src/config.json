@@ -331,6 +331,8 @@
 
   "FP_IO_HLENGTH": 2,
   "FP_IO_VLENGTH": 2,
+  "IO_PIN_H_LENGTH": 2,
+  "IO_PIN_V_LENGTH": 2,
 
   "//": "Clock",
   "RUN_CTS": 0,
