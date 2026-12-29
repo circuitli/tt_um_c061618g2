@@ -33,7 +33,7 @@ define_pdn_grid \
     -name stdcell_grid \
     -starts_with POWER \
     -voltage_domain CORE \
-    -pins $::env(PDN_HORIZONTAL_LAYER)
+    -pins $::env(TILE_PDN_VERTICAL_LAYER)
 
 #add_pdn_stripe \
     -grid stdcell_grid \
