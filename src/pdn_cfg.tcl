@@ -69,7 +69,7 @@ if { $::env(PDN_ENABLE_RAILS) == 1 } {
         -layers "$::env(PDN_RAIL_LAYER) $::env(TILE_PDN_VERTICAL_LAYER)"
 }
 
-add_pdn_connect \
+#add_pdn_connect \
     -grid stdcell_grid \
     -layers "$::env(PDN_HORIZONTAL_LAYER) $::env(TILE_PDN_VERTICAL_LAYER)" 
 
