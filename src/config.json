@@ -87,7 +87,10 @@
 
     "FP_MACRO_HORIZONTAL_HALO": 3.36,
     "FP_MACRO_VERTICAL_HALO": 3.78,
-    "FP_PRUNE_THRESHOLD": 0
+    "FP_PRUNE_THRESHOLD": 0,
+
+    "//": "!!! DO NOT CHANGE ANYTHING BELOW THIS POINT !!!",
+    "FP_PDN_VPITCH": 38.87
   },
 
   "pdk::ihp-sg13cmos5l": {
@@ -328,8 +331,6 @@
 
   "FP_IO_HLENGTH": 2,
   "FP_IO_VLENGTH": 2,
-
-  "FP_PDN_VPITCH": 38.87,
 
   "//": "Clock",
   "RUN_CTS": 0,
