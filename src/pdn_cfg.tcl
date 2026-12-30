@@ -54,23 +54,6 @@ if { $::env(PDN_ENABLE_RAILS) == 1 } {
         -followpins \
         -extend_to_core_ring
 
-    # Connect horizontal Metal1 cell rails to the Vertical power straps (Metal4)
-    #add_pdn_stripe \
-        -grid stdcell_grid \
-        -layer Metal2 \
-        -width 0.48 \
-        -pitch 12.5 -offset 3.0 \
-        -starts_with POWER \
-        -extend_to_core_ring
-
-    #add_pdn_connect \
-        -grid stdcell_grid \
-        -layers "$::env(PDN_RAIL_LAYER) Metal2"      ;# M1 → M2
-
-    #add_pdn_connect \
-        -grid stdcell_grid \
-        -layers "Metal2 $::env(PDN_VERTICAL_LAYER)"  ;# M2 → M4
-
     add_pdn_stripe -grid stdcell_grid -layer Metal3 \
         -width 1.0 -pitch 25.0 -offset 12.5 \
         -starts_with POWER -extend_to_core_ring
