@@ -87,8 +87,8 @@
       "sg13cmos5l_decap_4",
       "sg13cmos5l_decap_8"
     ],
-    "VDD_NETS": [ "vdd" ],
-    "GND_NETS": [ "vss" ],
+    "VDD_NETS": [ "VPWR" ],
+    "GND_NETS": [ "VGND" ],
 
     "FP_CORE_UTIL": 55,
     "PL_TARGET_DENSITY_PCT": 65,

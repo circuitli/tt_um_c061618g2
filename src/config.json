@@ -116,7 +116,7 @@
       }
     },
     "RT_MAX_LAYER": "Metal4",
-    "PDN_MACRO_CONNECTIONS": [
+    "_PDN_MACRO_CONNECTIONS": [
       "u_c061618g2 VPWR VGND vdd vss"
     ],
     "PDN_VOFFSET": 38.4,
