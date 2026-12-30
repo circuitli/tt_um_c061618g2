@@ -119,6 +119,8 @@
     "PDN_MACRO_CONNECTIONS": [
       "u_c061618g2 VPWR VGND vdd vss"
     ],
+    "PDN_VOFFSET": 38.4,
+    "PDN_CORE_RING": true,
 
     "LVS_FLATTEN_CELLS": [],
     "LVS_IGNORE_CELLS": [
@@ -167,7 +169,7 @@
     "STD_CELL_LIBRARY": "gf180mcu_fd_sc_mcu7t5v0"
   },
 
-  "PDN_CORE_RING": false,
+  "_PDN_CORE_RING": false,
   "PDN_ENABLE_RAILS": true,
   "_PDN_ENABLE_MACROS_GRID": false,
   "_PDN_CONNECT_MACROS_TO_GRID": true,
