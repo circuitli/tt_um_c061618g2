@@ -12,6 +12,7 @@
   "//": "Here are some of the variables you may want to change:",
 
   "DESIGN_NAME": "tt_um_c061618g2",
+
   "_VERBOSE": 2,
   "_LOG_LEVEL": "DEBUG",
 
@@ -26,6 +27,12 @@
   "VDD_NETS": [ "VPWR" ],
   "GND_NETS": [ "VGND" ],
 
+  "//": "SYNTH_FLAT_TOP - global flattening to preserve submodule boundaries for physical macro bounding and hierarchical power grid connection",
+  "SYNTH_FLAT_TOP": true,
+
+  "//": "SYNTH_HIERARCHY_MODE - Flattening unrolls vector arrays and module contexts into standalone primitives, removing illegal indexing brackets from the post-synthesis netlist ports for Workcraft compatibility",
+  "_SYNTH_HIERARCHY_MODE": "keep",
+
   "// -------------------------------------------------------------------------": "",
   "// STRICT PROCESS-SPECIFIC OVERRIDES ONLY": "",
   "// -------------------------------------------------------------------------": "",
@@ -33,18 +40,22 @@
     "VERILOG_DEFINES": [ "IHP_SG13G2" ],
     "macro_x": 22.08,
     "macro_y": 102.06,
+    "macro_height": "expr::(3.78 * 12)",
     "MACROS": {
       "c061618g2": {
         "gds": [ "dir::../macros/gds/c061618g2.gds" ],
         "lef": [ "dir::../macros/lef/c061618g2.lef" ],
-        "nl": [ "dir::../macros/pnl/c061618g2.pnl.v" ],
+        "vh": [ "dir::macros/vh/c061618g2.vh" ],
+        "nl": [ "dir::../macros/nl/c061618g2.nl.v" ],
+        "pnl": [ "dir::../macros/pnl/c061618g2.pnl.v" ],
+        "lib": {
+          "nom_typ_1p20V_25C": [ "dir::../macros/lib/c061618g2__nom_typ_1p20V_25C.lib" ]
+        },
         "spef": {
-          "min*": [ "dir::../macros/spef/c061618g2.nom.spef" ],
-          "nom": [ "dir::../macros/spef/c061618g2.nom.spef" ],
-          "max": [ "dir::../macros/spef/c061618g2.nom.spef" ]
+          "nom_typ_1p20V_25C": [ "dir::../macros/spef/c061618g2.nom.spef" ]
         },
         "instances": {
-          "u_c061618g2": {
+          "u_c061618g2_1": {
             "location": [ "expr::($macro_x)", "expr::($macro_y)" ],
             "orientation": "N"
           }
@@ -54,7 +65,7 @@
     "RT_MAX_LAYER": "Metal4",
     "PDN_HORIZONTAL_LAYER": "Metal5",
     "PDN_MACRO_CONNECTIONS": [
-      "u_c061618g2 VPWR VGND vdd vss"
+      "u_c061618g2_1 VPWR VGND VPWR VGND"
     ],
 
     "PDN_HWIDTH": 0.96,
@@ -96,19 +107,23 @@
   "pdk::ihp-sg13cmos5l": {
     "VERILOG_DEFINES": [ "IHP_SG13CMOS5L" ],
     "macro_x": 22.08,
-    "macro_y": 102.06,
+    "macro_y": 105.84,
+    "macro_height": "expr::(3.78 * 13)",
     "MACROS": {
       "c061618g2": {
         "gds": [ "dir::../macros/gds/c061618g2.gds" ],
         "lef": [ "dir::../macros/lef/c061618g2.lef" ],
-        "nl": [ "dir::../macros/pnl/c061618g2.pnl.v" ],
+        "vh": [ "dir::macros/vh/c061618g2.vh" ],
+        "nl": [ "dir::../macros/nl/c061618g2.nl.v" ],
+        "pnl": [ "dir::../macros/pnl/c061618g2.pnl.v" ],
+        "lib": {
+          "nom_typ_1p20V_25C": [ "dir::../macros/lib/c061618g2__nom_typ_1p20V_25C.lib" ]
+        },
         "spef": {
-          "min*": [ "dir::../macros/spef/c061618g2.nom.spef" ],
-          "nom": [ "dir::../macros/spef/c061618g2.nom.spef" ],
-          "max": [ "dir::../macros/spef/c061618g2.nom.spef" ]
+          "nom_typ_1p20V_25C": [ "dir::../macros/spef/c061618g2.nom.spef" ]
         },
         "instances": {
-          "u_c061618g2": {
+          "u_c061618g2_1": {
             "location": [ "expr::($macro_x)", "expr::($macro_y)" ],
             "orientation": "N"
           }
@@ -116,10 +131,9 @@
       }
     },
     "RT_MAX_LAYER": "Metal4",
-    "_PDN_MACRO_CONNECTIONS": [
-      "u_c061618g2 VPWR VGND vdd vss"
+    "PDN_MACRO_CONNECTIONS": [
+      "u_c061618g2_1 VPWR VGND VPWR VGND"
     ],
-    "PDN_VOFFSET": 22.08,
     "_PDN_CORE_RING": true,
 
     "LVS_FLATTEN_CELLS": [],
@@ -137,6 +151,9 @@
       "sg13cmos5l_decap_4",
       "sg13cmos5l_decap_8"
     ],
+
+    "PDN_VSPACING": 2.1,
+    "PDN_VOFFSET": 22.08,
 
     "PDN_SKIPTRIM": false,
 
@@ -205,14 +222,8 @@
   "//": "SYNTH_FLATTEN - Disable global flattening to preserve submodule boundaries for physical macro bounding and hierarchical power grid connection",
   "_SYNTH_FLATTEN": true,
 
-  "//": "SYNTH_FLAT_TOP - Disable global flattening to preserve submodule boundaries for physical macro bounding and hierarchical power grid connection",
-  "SYNTH_FLAT_TOP": false,
-
   "//": "SYNTH_HIERARCHICAL - Force hierarchical synthesis to retain structural instance blocks so OpenROAD placement engines can identify the fence constraint target",
   "_SYNTH_HIERARCHICAL": true,
-
-  "//": "SYNTH_HIERARCHY_MODE - Flattening unrolls vector arrays and module contexts into standalone primitives, removing illegal indexing brackets from the post-synthesis netlist ports for Workcraft compatibility",
-  "SYNTH_HIERARCHY_MODE": "keep",
 
   "//": "SYNTH_WRITE_NOATTR - Stripping compiler attributes removes internal Yosys properties, which cleans up backslash-escaped structural node names that crash the Workcraft token engine",
   "_SYNTH_WRITE_NOATTR": false,
