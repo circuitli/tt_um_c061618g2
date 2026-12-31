@@ -21,8 +21,8 @@ module tt_um_c061618g2 (
     input  wire [7:0] ui_in,    // Dedicated hardware inputs
     output wire [7:0] uo_out,   // Dedicated hardware outputs
     input  wire [7:0] uio_in,   // Bidirectional bus input network
-    (* keep = "true" *) output wire [7:0] uio_out,  // Bidirectional bus output network
-    (* keep = "true" *) output wire [7:0] uio_oe,   // Safe output enablement bus mapping
+    output wire [7:0] uio_out,  // Bidirectional bus output network
+    output wire [7:0] uio_oe,   // Safe output enablement bus mapping
     input  wire [0:0] ena,      // Tiny Tapeout macro block enable signal
     input  wire [0:0] clk,      // System clock injected for wrapper compliance
     input  wire [0:0] rst_n     // Active-low system reset
@@ -31,7 +31,7 @@ module tt_um_c061618g2 (
     // =========================================================================
     // 2. CORE HIERARCHICAL INSTANTIATION
     // =========================================================================
-    (* keep_hierarchy = "TRUE" *) 
+    (* flatten *) 
     c061618g2 u_c061618g2 (
         .clk     (clk),
         .rst_n   (rst_n),
