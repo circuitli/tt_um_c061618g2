@@ -124,44 +124,83 @@ jobs:
 
       - name: Grep macro instance names in run tree
         if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+
           echo "=== Macro tree ==="
-          find macros -type f | sort
+          find macros -type f 2>/dev/null | sort || true
 
           echo "=== files mentioning u_c061618g2 ==="
           grep -rl 'u_c061618g2' runs/ 2>/dev/null | head -n 20 || true
-          grep -rhoE '[A-Za-z0-9_.]*u_c061618g2g?_[0-9]+' $(grep -rl 'u_c061618g2' runs/ 2>/dev/null) 2>/dev/null | sort -u || true
+          grep -rhoE '[A-Za-z0-9_.]*u_c061618g2_[0-9]+' $(grep -rl 'u_c061618g2' runs/ 2>/dev/null) 2>/dev/null | sort -u || true
 
           echo "=== instance lines in any DEF ==="
           grep -hE '^[[:space:]]*- .*u_c061618g2' runs/ --include='*.def' -r 2>/dev/null | head -n 10 || true
 
           echo "=== Which file holds which ==="
-          NETLIST=$(find runs -type f -name '*.nl.v' -printf '%s %p\n' 2>/dev/null \
-            | sort -rn | sed -n '1s/^[0-9]* //p' || true)
+          NETLIST=""
+          for f in $(find runs -type f -name '*.nl.v' 2>/dev/null || true); do
+            NETLIST="$f"
+            break
+          done
           if [ -n "$NETLIST" ]; then
             echo "=== Probing: $NETLIST ==="
-            grep -oE '[A-Za-z0-9_.]*u_c061618g2g?_[0-9]+' "$NETLIST" | sort -u || true
-            grep -n -B2 'u_c061618g2g_1\|u_c061618g2_1' "$NETLIST" || true
+            grep -oE '[A-Za-z0-9_.]*u_c061618g2_[0-9]+' "$NETLIST" | sort -u || true
+            grep -n -B2 'u_c061618g2_1' "$NETLIST" || true
             grep -n '^module' "$NETLIST" || true
           else
             echo "::warning::No .nl.v netlist found under runs/"
           fi
 
+          echo "=== Macro nl power pins ==="
+          if [ -f macros/nl/c061618g2.nl.v ]; then
+            sed -n '1,15p' macros/nl/c061618g2.nl.v || true
+            grep -n 'inout' macros/nl/c061618g2.nl.v || echo "NO INOUT DECLARATIONS"
+          else
+            echo "::warning::macros/nl/c061618g2.nl.v not present"
+          fi
+
+          echo "=== pnl.v power pins ==="
+          PNL=$(find macros -name '*.pnl.v' 2>/dev/null | head -n 1 || true)
+          if [ -n "$PNL" ]; then
+            grep -n 'VGND\|VPWR' "$PNL" > /tmp/pnl_pins.txt || true
+            head -n 10 /tmp/pnl_pins.txt || true
+          else
+            echo "::warning::No .pnl.v in macros/"
+          fi
+
+          echo "=== PDN grid errors ==="
+          grep -iE 'macro|PDN_MACRO' runs/wokwi/21-openroad-generatepdn/openroad-generatepdn.log | head -n 30 || true
+          head -n 30 runs/wokwi/21-openroad-generatepdn/VPWR-grid-errors.rpt 2>/dev/null || true
+          head -n 30 runs/wokwi/21-openroad-generatepdn/VGND-grid-errors.rpt 2>/dev/null || true
+
+          echo "=== macro LEF power pins ==="
+          LEF=$(find macros -name '*.lef' 2>/dev/null | head -n 1 || true)
+          if [ -n "$LEF" ]; then
+            grep -n '^PIN ' "$LEF" | head -n 20 || echo "(no PIN statements)"
+            echo "--- power pin details ---"
+            grep -n -A6 'PIN VPWR\|PIN VGND\|PIN VDD\|PIN VSS' "$LEF" | head -n 40 || true
+          else
+            echo "::warning::No .lef in macros/"
+          fi
+
+          echo "=== setpowerconnections log ==="
+          SPC_LOG=$(find runs -name 'odb-setpowerconnections.log' 2>/dev/null | head -n 1 || true)
+          if [ -n "$SPC_LOG" ]; then
+            cat "$SPC_LOG"
+          else
+            echo "::warning::No setpowerconnections log under runs/"
+          fi
+
           echo "=== Resolved ==="
           RESOLVED=$(find runs -name 'resolved.json' 2>/dev/null | head -n 1 || true)
+          grep -n -A6 'PDN_MACRO_CONNECTIONS' "$RESOLVED" || true
           if [ -n "$RESOLVED" ]; then
             grep -A30 '"MACROS"' "$RESOLVED" || true
           else
             echo "::warning::No resolved.json under runs/"
-          fi
-
-          echo "=== PNL ==="
-          PNL=$(find macros -name '*.pnl.v' 2>/dev/null | head -n 1 || true)
-          if [ -n "$PNL" ]; then
-            grep -nE '\\\\actual_design|actual_design\.u_' "$PNL" | head -n 20 || true
-          else
-            echo "::warning::No .pnl.v in macros/"
           fi
 
           echo "=== Keep (RTL) ==="
@@ -175,19 +214,6 @@ jobs:
             echo "::warning::No yosys-synthesis.log anywhere under runs/"
           fi
 
-          echo "=== Flatten (synthesis log) ==="
-          if [ -n "$LOG" ]; then
-            grep -n 'flatten\|autoname\|rename' "$LOG" || true
-          fi
-
-          echo "=== synth script (config.json of synth step) ==="
-          SYNTH_CFG=$(find runs -path '*yosys-synthesis*' -name 'config.json' 2>/dev/null | head -n 1 || true)
-          if [ -n "$SYNTH_CFG" ]; then
-            sed -n '1,80p' "$SYNTH_CFG"
-          else
-            echo "::warning::No yosys-synthesis config.json under runs/"
-          fi
-
           echo "=== error.log ==="
           ERRLOG=$(find runs -name 'error.log' 2>/dev/null | head -n 1 || true)
           if [ -n "$ERRLOG" ]; then
@@ -195,21 +221,53 @@ jobs:
           else
             echo "::notice::No error.log under runs/"
           fi
+
           echo "=== verilator lint log ==="
-          grep -n -A3 -iE 'error|warning' runs/wokwi/01-verilator-lint/verilator-lint.log | head -n 60 || true
-
-          echo "=== linterrors dir ==="
-          find runs/wokwi/03-checker-linterrors -type f | sort
-          for f in $(find runs/wokwi/03-checker-linterrors -type f -name '*.log' 2>/dev/null); do
-            echo "--- $f ---"; tail -n 60 "$f"
-          done
-
-          echo "=== checkmacroinstances log tail ==="
-          CMI_LOG=$(find runs -type f -name '*checkmacroinstances*.log' 2>/dev/null | head -n 1 || true)
-          if [ -n "$CMI_LOG" ]; then
-            tail -n 60 "$CMI_LOG"
+          VLINT=$(find runs -type f -name 'verilator-lint.log' 2>/dev/null | head -n 1 || true)
+          if [ -n "$VLINT" ]; then
+            grep -n -A3 -iE 'error|warning' "$VLINT" > /tmp/vlint.txt || true
+            head -n 60 /tmp/vlint.txt || true
           else
-            echo "::warning::No checkmacroinstances log under runs/"
+            echo "::warning::No verilator-lint.log under runs/"
+          fi
+
+          echo "=== lint config views (this run) ==="
+          LE_CFG=$(find runs -type f -name 'config.json' -path '*verilator-lint*' 2>/dev/null | head -n 1 || true)
+          if [ -n "$LE_CFG" ]; then
+            grep -nE '"(vh|nl|pnl)"' "$LE_CFG" || echo "(no vh/nl/pnl keys in lint config)"
+          else
+            echo "::warning::No verilator-lint config.json under runs/"
+          fi
+
+          echo "=== project.v power hookup ==="
+          if [ -f src/project.v ]; then
+            sed -n '40,90p' src/project.v || true
+          else
+            echo "::warning::src/project.v not present"
+          fi
+
+          echo "=== macro vh view ==="
+          VH=$(find macros -name '*.vh' 2>/dev/null | head -n 1 || true)
+          if [ -n "$VH" ]; then
+            cat "$VH"
+            if grep -qE '^[[:space:]]*(input|output|inout)[[:space:]]' "$VH"; then
+              echo "OK: .vh contains port direction declarations"
+            else
+              echo "::error::.vh has NO port direction declarations"
+            fi
+          else
+            echo "::warning::No .vh in macros/"
+          fi
+
+          echo "=== Artifact freshness: which macros run fed this flow ==="
+          LAST_MACROS=$(gh run list --workflow=macros.yaml --status=success --limit=1 \
+            --json databaseId,headSha -q '.[0] | "\(.databaseId) @ \(.headSha[0:8])"' 2>/dev/null || true)
+          echo "Latest successful macros run: ${LAST_MACROS:-none}"
+          if [ -n "$LAST_MACROS" ]; then
+            RUN_ID=$(echo "$LAST_MACROS" | cut -d' ' -f1)
+            gh run download "$RUN_ID" --name precompiled-macros --dir /tmp/macros_check 2>/dev/null \
+              && { find /tmp/macros_check -name '*.vh' | sort || echo "(no .vh in the artifact)"; } \
+              || echo "::warning::Could not download precompiled-macros from run $RUN_ID"
           fi
 
           echo "=== dotted-name source files ==="
@@ -222,7 +280,8 @@ jobs:
         run: |
           # find where MACROS/lib/spef are defined in the 3.1.0 source
           gh api "repos/librelane/librelane/git/trees/3.1.0?recursive=1" \
-            --jq '.tree[].path' | grep -iE 'macro|state' 
+            --jq '.tree[].path' > /tmp/ll_tree.txt || true
+          grep -iE 'macro|state' /tmp/ll_tree.txt || true
 
           gh api "repos/librelane/librelane/contents/librelane/state/design_format.py?ref=3.1.0" \
             -H "Accept: application/vnd.github.raw" > /tmp/ll_df.py || true
@@ -234,9 +293,23 @@ jobs:
           echo "=== state.py ==="
           grep -n -B3 -A15 'MACROS' /tmp/ll_state.py || true
 
-          echo "=== using_macros.md (canonical view keys) ==="
           gh api "repos/librelane/librelane/contents/docs/source/usage/using_macros.md?ref=3.1.0" \
-            -H "Accept: application/vnd.github.raw" | grep -n -iE 'MACRO_|views|spef|pnl|lib|gds|lef' | head -n 40 || true
+            -H "Accept: application/vnd.github.raw" > /tmp/using_macros.md || true
+
+          echo "=== using_macros.md (canonical view keys) ==="
+          grep -n -iE 'MACRO_|views|spef|pnl|lib|gds|lef' /tmp/using_macros.md | head -n 40 || true
+
+          echo "=== view selection knobs in LibreLane 3.1 ==="
+          grep -n -B3 -A10 -iE 'view|nl|pnl|USE_POWER_PINS' /tmp/using_macros.md | head -n 80 || true
+
+          gh api "repos/librelane/librelane/contents/librelane/steps/__init__.py?ref=3.1.0" \
+            -H "Accept: application/vnd.github.raw" > /tmp/ll_steps.py || true
+          echo "=== steps/__init__.py view refs ==="
+          grep -n -iE 'macro.*view|view.*macro|\.nl\b|\.pnl\b|USE_POWER_PINS' /tmp/ll_steps.py | head -n 40 || true
+
+          gh api "repos/librelane/librelane/contents/docs/source/usage/using_macros.md?ref=3.1.0" \
+            -H "Accept: application/vnd.github.raw" > /tmp/using_macros.md || true
+          grep -n -B3 -A10 -iE 'PDN|power|strap' /tmp/using_macros.md | head -n 60 || true
 
   pdk-drift-check:
     needs: gds
